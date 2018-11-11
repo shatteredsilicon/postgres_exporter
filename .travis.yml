@@ -14,15 +14,16 @@ env:
 
 services:
 - docker
-
-go_import_path: github.com/percona/postgres_exporter
-
-before_script:
-- sudo service postgresql stop
-- docker --version
-- docker-compose --version
-- docker-compose up -d
-
+language: go
+go:
+- '1.11'
+before_install:
+- go get -v github.com/mattn/goveralls
+- sudo wget -O /usr/local/bin/p2 https://github.com/wrouesnel/p2cli/releases/download/r4/p2
+  && sudo chmod +x /usr/local/bin/p2
+- sudo wget -O /usr/local/bin/docker-compose https://github.com/docker/compose/releases/download/1.9.0-rc4/docker-compose-Linux-x86_64
+  && sudo chmod +x /usr/local/bin/docker-compose
+- sudo apt-get update && sudo apt-get install postgresql-client-common
 script:
 - make
 - make test
