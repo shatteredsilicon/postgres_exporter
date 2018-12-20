@@ -92,7 +92,7 @@ var (
 		"Do not run, simply dump the maps.",
 	).Bool()
 
-	constantLabelsList = kingpin.Flag("constantLabels", "A list of label=value separated by comma(,).").Default("").OverrideDefaultFromEnvar("PG_EXPORTER_CONTANT_LABELS").String()
+	constantLabelsList = kingpin.Flag("constantLabels", "A list of label=value separated by comma(,).").Default("").OverrideDefaultFromEnvar("PG_EXPORTER_CONSTANT_LABELS").String()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -988,6 +988,11 @@ func WithConstantLabels(s string) ExporterOpt {
 
 func parseConstLabels(s string) prometheus.Labels {
 	labels := make(prometheus.Labels)
+
+	s = strings.TrimSpace(s)
+	if len(s) == 0 {
+		return labels
+	}
 
 	parts := strings.Split(s, ",")
 	for _, p := range parts {
