@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/baidubce/bce-sdk-go/util/log"
 	"github.com/blang/semver"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
@@ -521,9 +520,9 @@ func addQueries(content []byte, pgVersion semver.Version, server *Server) error 
 	for k, v := range partialExporterMap {
 		_, found := server.metricMap[k]
 		if found {
-			log.Debugln("Overriding metric", k, "from user YAML file.")
+			slog.Debug(fmt.Sprint("Overriding metric", k, "from user YAML file."))
 		} else {
-			log.Debugln("Adding new metric", k, "from user YAML file.")
+			slog.Debug(fmt.Sprint("Adding new metric", k, "from user YAML file."))
 		}
 		server.metricMap[k] = v
 	}
@@ -532,9 +531,9 @@ func addQueries(content []byte, pgVersion semver.Version, server *Server) error 
 	for k, v := range newQueryOverrides {
 		_, found := server.queryOverrides[k]
 		if found {
-			log.Debugln("Overriding query override", k, "from user YAML file.")
+			slog.Debug(fmt.Sprint("Overriding query override", k, "from user YAML file."))
 		} else {
-			log.Debugln("Adding new query override", k, "from user YAML file.")
+			slog.Debug(fmt.Sprint("Adding new query override", k, "from user YAML file."))
 		}
 		server.queryOverrides[k] = v
 	}
@@ -826,7 +825,7 @@ func NewServer(dsn string, opts ...ServerOpt) (*Server, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	log.Infof("Established new database connection to %q.", fingerprint)
+	slog.Info(fmt.Sprintf("Established new database connection to %q.", fingerprint))
 
 	s := &Server{
 		db: db,
@@ -851,7 +850,7 @@ func (s *Server) Close() error {
 func (s *Server) Ping() error {
 	if err := s.db.Ping(); err != nil {
 		if cerr := s.Close(); cerr != nil {
-			log.Errorf("Error while closing non-pinging DB connection to %q: %v", s, cerr)
+			slog.Error(fmt.Sprintf("Error while closing non-pinging DB connection to %q: %v", s, cerr))
 		}
 		return err
 	}
@@ -870,7 +869,7 @@ func (s *Server) Scrape(ch chan<- prometheus.Metric, errGauge prometheus.Gauge, 
 
 	if !disableSettingsMetrics {
 		if err := querySettings(ch, s); err != nil {
-			log.Errorf("Error retrieving settings: %s", err)
+			slog.Error(fmt.Sprintf("Error retrieving settings: %s", err))
 			errGauge.Inc()
 		}
 	}
@@ -922,7 +921,7 @@ func (s *Servers) Close() {
 	defer s.m.Unlock()
 	for _, server := range s.servers {
 		if err := server.Close(); err != nil {
-			log.Errorf("failed to close connection to %q: %v", server, err)
+			slog.Error(fmt.Sprintf("failed to close connection to %q: %v", server, err))
 		}
 	}
 }
@@ -992,7 +991,7 @@ func parseConstLabels(s string) prometheus.Labels {
 	for _, p := range parts {
 		keyValue := strings.Split(strings.TrimSpace(p), "=")
 		if len(keyValue) != 2 {
-			log.Errorf(`Wrong constant labels format %q, should be "key=value"`, p)
+			slog.Error(fmt.Sprintf(`Wrong constant labels format %q, should be "key=value"`, p))
 			continue
 		}
 		key := strings.TrimSpace(keyValue[0])
@@ -1214,7 +1213,7 @@ func queryNamespaceMappings(ch chan<- prometheus.Metric, server *Server) map[str
 	namespaceErrors := make(map[string]error)
 
 	for namespace, mapping := range server.metricMap {
-		log.Debugln("Querying namespace: ", namespace)
+		slog.Debug(fmt.Sprint("Querying namespace: ", namespace))
 		nonFatalErrors, err := queryNamespaceMapping(ch, server, namespace, mapping)
 		// Serious error - a namespace disappeared
 		if err != nil {
@@ -1234,7 +1233,7 @@ func queryNamespaceMappings(ch chan<- prometheus.Metric, server *Server) map[str
 
 // Check and update the exporters query maps if the version has changed.
 func (e *Exporter) checkMapVersions(ch chan<- prometheus.Metric, server *Server) error {
-	log.Debugf("Querying Postgres Version on %q", server)
+	slog.Debug(fmt.Sprintf("Querying Postgres Version on %q", server))
 	versionRow := server.db.QueryRow("SELECT version();")
 	var versionString string
 	err := versionRow.Scan(&versionString)
@@ -1246,12 +1245,12 @@ func (e *Exporter) checkMapVersions(ch chan<- prometheus.Metric, server *Server)
 		return fmt.Errorf("Error parsing version string on %q: %v", server, err)
 	}
 	if !e.disableDefaultMetrics && semanticVersion.LT(lowestSupportedVersion) {
-		log.Warnf("PostgreSQL version is lower on %q then our lowest supported version! Got %s minimum supported is %s.", server, semanticVersion, lowestSupportedVersion)
+		slog.Warn(fmt.Sprintf("PostgreSQL version is lower on %q then our lowest supported version! Got %s minimum supported is %s.", server, semanticVersion, lowestSupportedVersion))
 	}
 
 	// Check if semantic version changed and recalculate maps if needed.
 	if semanticVersion.NE(server.lastMapVersion) || server.metricMap == nil {
-		log.Infof("Semantic Version Changed on %q: %s -> %s", server, server.lastMapVersion, semanticVersion)
+		slog.Info(fmt.Sprintf("Semantic Version Changed on %q: %s -> %s", server, server.lastMapVersion, semanticVersion))
 		server.mappingMtx.Lock()
 
 		if e.disableDefaultMetrics {
@@ -1277,7 +1276,7 @@ func (e *Exporter) checkMapVersions(ch chan<- prometheus.Metric, server *Server)
 				hashsumStr := fmt.Sprintf("%x", sha256.Sum256(userQueriesData))
 
 				if err := addQueries(userQueriesData, semanticVersion, server); err != nil {
-					log.Errorln("Failed to reload user queries:", e.userQueriesPath, err)
+					slog.Error(fmt.Sprint("Failed to reload user queries:", e.userQueriesPath, err))
 					e.userQueriesError.WithLabelValues(e.userQueriesPath, hashsumStr).Set(1)
 				} else {
 					// Mark user queries as successfully loaded
@@ -1321,7 +1320,7 @@ func (e *Exporter) scrapeDSN(ch chan<- prometheus.Metric, dsn string) {
 		if pDSN, pErr := parseDSN(dsn); pErr == nil {
 			loggableDSN = pDSN.String()
 		}
-		log.Errorf("Error opening connection to database (%s): %v", loggableDSN, err)
+		slog.Error(fmt.Sprintf("Error opening connection to database (%s): %v", loggableDSN, err))
 		e.error.Inc()
 		return
 	}
@@ -1331,7 +1330,7 @@ func (e *Exporter) scrapeDSN(ch chan<- prometheus.Metric, dsn string) {
 
 	// Check if map versions need to be updated
 	if err := e.checkMapVersions(ch, server); err != nil {
-		log.Warnln("Proceeding with outdated query maps, as the Postgres version could not be determined:", err)
+		slog.Warn(fmt.Sprint("Proceeding with outdated query maps, as the Postgres version could not be determined:", err))
 		e.error.Inc()
 	}
 

@@ -9,7 +9,7 @@ require (
 	github.com/lib/pq v1.10.9
 	github.com/prometheus/client_golang v1.20.4
 	github.com/prometheus/client_model v0.6.2
-	github.com/prometheus/common v0.67.5
+	github.com/prometheus/common v0.67.4
 	github.com/prometheus/exporter-toolkit v0.15.1
 	golang.org/x/crypto v0.52.0
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c
