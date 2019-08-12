@@ -100,6 +100,10 @@ var (
 		"constantLabels",
 		"A list of label=value separated by comma(,).",
 	).Default("").Envar("PG_EXPORTER_CONSTANT_LABELS").String()
+	excludeDatabases = kingpin.Flag(
+		"exclude-databases",
+		"A list of databases to remove when autoDiscoverDatabases is enabled",
+	).Default("").Envar("PG_EXPORTER_EXCLUDE_DATABASES").String()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -953,6 +957,7 @@ type Exporter struct {
 
 	disableDefaultMetrics, disableSettingsMetrics, autoDiscoverDatabases bool
 
+	excludeDatabases []string
 	dsn              []string
 	userQueriesPath  string
 	constantLabels   prometheus.Labels
@@ -988,6 +993,13 @@ func DisableSettingsMetrics(b bool) ExporterOpt {
 func AutoDiscoverDatabases(b bool) ExporterOpt {
 	return func(e *Exporter) {
 		e.autoDiscoverDatabases = b
+	}
+}
+
+// ExcludeDatabases allows to filter out result from AutoDiscoverDatabases
+func ExcludeDatabases(s string) ExporterOpt {
+	return func(e *Exporter) {
+		e.excludeDatabases = strings.Split(s, ",")
 	}
 }
 
@@ -1385,6 +1397,9 @@ func (e *Exporter) discoverDatabaseDSNs() []string {
 			continue
 		}
 		for _, databaseName := range databaseNames {
+			if contains(e.excludeDatabases, databaseName) {
+				continue
+			}
 			parsedDSN.Path = databaseName
 			dsns[parsedDSN.String()] = struct{}{}
 		}
@@ -1495,6 +1510,15 @@ func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
 	}
 }
 
+func contains(a []string, x string) bool {
+	for _, n := range a {
+		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
 	kingpin.Version(version.Print(program))
 	kingpin.HelpFlag.Short('h')
@@ -1535,6 +1559,7 @@ func main() {
 		AutoDiscoverDatabases(*autoDiscoverDatabases),
 		WithUserQueriesPath(*queriesPath),
 		WithConstantLabels(*constantLabelsList),
+		ExcludeDatabases(*excludeDatabases),
 	)
 	defer func() {
 		exporter.servers.Close()
