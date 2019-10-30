@@ -1610,6 +1610,17 @@ func main() {
 
 	handlerFunc := newHandler(exporter)
 	http.Handle(*metricsPath, promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer, handlerFunc))
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8") // nolint: errcheck
+		w.Write([]byte(`<html>
+		<head><title>Postgres exporter</title></head>
+		<body>
+		<h1>Postgres exporter</h1>
+		<p><a href='` + *metricsPath + `'>Metrics</a></p>
+		</body>
+		</html>
+		`))
+	})
 
 	var authC authConfig
 	if *webAuthFile != "" {
