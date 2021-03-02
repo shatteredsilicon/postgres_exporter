@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/baidubce/bce-sdk-go/util/log"
 	"github.com/blang/semver"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
@@ -601,7 +600,7 @@ func parseUserQueries(content []byte) (map[string]intermediateMetricMap, map[str
 	newQueryOverrides := make(map[string]string)
 
 	for metric, specs := range userQueries {
-		log.Debugln("New user metric namespace from YAML:", metric, "Will cache results for:", specs.CacheSeconds)
+		slog.Debug("New user metric namespace from YAML metric", "metric", metric, "cache_seconds", specs.CacheSeconds)
 		newQueryOverrides[metric] = specs.Query
 		metricMap, ok := metricMaps[metric]
 		if !ok {
@@ -897,14 +896,14 @@ func dbToUint64(t interface{}) (uint64, bool) {
 		strV := string(v)
 		result, err := strconv.ParseUint(strV, 10, 64)
 		if err != nil {
-			log.Infoln("Could not parse []byte:", err)
+			slog.Info("Could not parse []byte", "err", err)
 			return 0, false
 		}
 		return result, true
 	case string:
 		result, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
-			log.Infoln("Could not parse string:", err)
+			slog.Info("Could not parse string", "err", err)
 			return 0, false
 		}
 		return result, true
@@ -1524,7 +1523,7 @@ func queryNamespaceMappings(ch chan<- prometheus.Metric, server *Server) map[str
 		slog.Debug(fmt.Sprint("Querying namespace: ", namespace))
 
 		if mapping.master && !server.master {
-			log.Debugln("Query skipped...")
+			slog.Debug("Query skipped...")
 			continue
 		}
 
@@ -1533,7 +1532,7 @@ func queryNamespaceMappings(ch chan<- prometheus.Metric, server *Server) map[str
 			serVersion, _ := semver.Parse(server.lastMapVersion.String())
 			runServerRange, _ := semver.ParseRange(server.runonserver)
 			if !runServerRange(serVersion) {
-				log.Debugln("Query skipped for database version: ", server.lastMapVersion.String(), " as it should be run on database server version: ", server.runonserver)
+				slog.Debug("Query skipped for this database version", "version", server.lastMapVersion.String(), "target_version", server.runonserver)
 				continue
 			}
 		}
@@ -1682,7 +1681,7 @@ func (e *Exporter) scrape(ch chan<- prometheus.Metric) {
 		if err := e.scrapeDSN(ch, dsn); err != nil {
 			errorsCount++
 
-			log.Errorf(err.Error())
+			slog.Error(err.Error())
 
 			if _, ok := err.(*ErrorConnectToServer); ok {
 				connectionErrorsCount++
@@ -1720,19 +1719,19 @@ func (e *Exporter) discoverDatabaseDSNs() []string {
 			var err error
 			dsnURI, err = url.Parse(dsn)
 			if err != nil {
-				log.Errorf("Unable to parse DSN as URI (%s): %v", loggableDSN(dsn), err)
+				slog.Error("Unable to parse DSN as URI", "dsn", loggableDSN(dsn), "err", err)
 				continue
 			}
 		} else if connstringRe.MatchString(dsn) {
 			dsnConnstring = dsn
 		} else {
-			log.Errorf("Unable to parse DSN as either URI or connstring (%s)", loggableDSN(dsn))
+			slog.Error("Unable to parse DSN as either URI or connstring", "dsn", loggableDSN(dsn))
 			continue
 		}
 
 		server, err := e.servers.GetServer(dsn)
 		if err != nil {
-			log.Errorf("Error opening connection to database (%s): %v", loggableDSN(dsn), err)
+			slog.Error("Error opening connection to database", "dsn", loggableDSN(dsn), "err", err)
 			continue
 		}
 		dsns[dsn] = struct{}{}
@@ -1742,7 +1741,7 @@ func (e *Exporter) discoverDatabaseDSNs() []string {
 
 		databaseNames, err := queryDatabases(server)
 		if err != nil {
-			log.Errorf("Error querying databases (%s): %v", loggableDSN(dsn), err)
+			slog.Error("Error querying databases", "dsn", loggableDSN(dsn), "err", err)
 			continue
 		}
 		for _, databaseName := range databaseNames {
@@ -1888,13 +1887,14 @@ func contains(a []string, x string) bool {
 func main() {
 	kingpin.Version(version.Print(program))
 	kingpin.HelpFlag.Short('h')
-	kingpin.Parse()
 
 	promslogConfig := &promslog.Config{}
 	flag.AddFlags(kingpin.CommandLine, promslogConfig)
 	if os.Getenv("DEBUG") == "1" {
 		promslogConfig.Level.Set("debug")
 	}
+	kingpin.Parse()
+
 	logger := promslog.New(promslogConfig)
 	slog.SetDefault(logger)
 
@@ -1915,7 +1915,8 @@ func main() {
 
 	dsn, err := getDataSources()
 	if err != nil {
-		log.Fatalf("failed reading data sources: %s", err.Error())
+		slog.Error("Failed reading data sources", "err", err.Error())
+		os.Exit(1)
 	}
 
 	if len(dsn) == 0 {

@@ -15,17 +15,17 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
 
-	"github.com/baidubce/bce-sdk-go/util/log"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 // Query the pg_settings view containing runtime variables
 func querySettings(ch chan<- prometheus.Metric, server *Server) error {
-	log.Debugf("Querying pg_setting view on %q", server)
+	slog.Debug("Querying pg_setting view", "server", server)
 
 	// pg_settings docs: https://www.postgresql.org/docs/current/static/view-pg-settings.html
 	//
