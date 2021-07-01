@@ -1,0 +1,543 @@
+// Copyright 2021 The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+
+	"github.com/alecthomas/kingpin/v2"
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/common/promslog"
+	"github.com/prometheus/common/promslog/flag"
+	"github.com/prometheus/common/version"
+	"github.com/prometheus/exporter-toolkit/web"
+	"go.yaml.in/yaml/v2"
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/ini.v1"
+)
+
+var (
+	configPath = kingpin.Flag(
+		"config",
+		"Path of config file",
+	).Default("/opt/ss/ssm-client/postgres_exporter.conf").String()
+
+	listenAddress = kingpin.Flag(
+		"web.listen-address",
+		"Address to listen on for web interface and telemetry.",
+	).Default("").Envar("PG_EXPORTER_WEB_LISTEN_ADDRESS").Strings()
+
+	metricsPath = kingpin.Flag(
+		"web.telemetry-path",
+		"Path under which to expose metrics.",
+	).Default("/metrics").Envar("PG_EXPORTER_WEB_TELEMETRY_PATH").String()
+
+	webAuthFile     = kingpin.Flag("web.auth-file", "Path to YAML file with server_user, server_password keys for HTTP Basic authentication.").String()
+	webConfigFile   = kingpin.Flag("web.config.file", "Path to prometheus web config file (YAML).").Default("/opt/ss/ssm-client/postgres_exporter.yml").String()
+	tlsMinVersion   = kingpin.Flag("web.tls-min-version", "Minimum TLS version that is acceptable.").String()
+	tlsMaxVersion   = kingpin.Flag("web.tls-max-version", "Maximum TLS version that is acceptable.").String()
+	tlsCipherSuites = kingpin.Flag(
+		"web.tls-cipher-suites",
+		"A list of enabled TLS 1.0–1.2 cipher suites. Check full list at https://github.com/golang/go/blob/master/src/crypto/tls/cipher_suites.go",
+	).Strings()
+	sslCertFile = kingpin.Flag(
+		"web.ssl-cert-file",
+		"Path to SSL certificate file.",
+	).String()
+	sslKeyFile = kingpin.Flag(
+		"web.ssl-key-file",
+		"Path to SSL key file.",
+	).String()
+	systemdSocket = kingpin.Flag(
+		"web.systemd-socket",
+		"Use systemd socket activation listeners instead of port listeners (Linux only).",
+	).Bool()
+
+	disableDefaultMetrics = kingpin.Flag(
+		"disable-default-metrics",
+		"Do not include default metrics.",
+	).Default("false").Envar("PG_EXPORTER_DISABLE_DEFAULT_METRICS").Bool()
+	disableSettingsMetrics = kingpin.Flag(
+		"disable-settings-metrics",
+		"Do not include pg_settings metrics.",
+	).Default("false").Envar("PG_EXPORTER_DISABLE_SETTINGS_METRICS").Bool()
+	autoDiscoverDatabases = kingpin.Flag(
+		"auto-discover-databases",
+		"Whether to discover the databases on a server dynamically.",
+	).Default("false").Envar("PG_EXPORTER_AUTO_DISCOVER_DATABASES").Bool()
+
+	queriesPath = kingpin.Flag(
+		"extend.query-path",
+		"Path to custom queries to run.",
+	).Default("").Envar("PG_EXPORTER_EXTEND_QUERY_PATH").String()
+
+	onlyDumpMaps = kingpin.Flag(
+		"dumpmaps",
+		"Do not run, simply dump the maps.",
+	).Bool()
+
+	constantLabelsList = kingpin.Flag(
+		"constantLabels",
+		"A list of label=value separated by comma(,).",
+	).Default("").Envar("PG_EXPORTER_CONSTANT_LABELS").String()
+	excludeDatabases = kingpin.Flag(
+		"exclude-databases",
+		"A list of databases to remove when autoDiscoverDatabases is enabled",
+	).Default("").Envar("PG_EXPORTER_EXCLUDE_DATABASES").String()
+	includeDatabases = kingpin.Flag(
+		"include-databases",
+		"A list of databases to include when autoDiscoverDatabases is enabled",
+	).Default("").Envar("PG_EXPORTER_INCLUDE_DATABASES").String()
+	metricPrefix = kingpin.Flag(
+		"metric-prefix",
+		"A metric prefix can be used to have non-default (not \"pg\") prefixes for each of the metrics",
+	).Default("pg").Envar("PG_EXPORTER_METRIC_PREFIX").String()
+
+	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
+	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
+	_ = kingpin.Flag("e", "").Hidden().Short('e').Action(convertFlagAction('e')).Strings()
+	_ = kingpin.Flag("t", "").Hidden().Short('t').Action(convertFlagAction('t')).Strings()
+
+	logger = log.NewNopLogger()
+)
+
+// Metric name parts.
+const (
+	// Namespace for all metrics.
+	namespace = "pg"
+	// Subsystems.
+	exporter = "exporter"
+	// The name of the exporter.
+	exporterName = "postgres_exporter"
+	// Metric label used for static string data thats handy to send to Prometheus
+	// e.g. version
+	staticLabelName = "static"
+	// Metric label used for server identification.
+	serverLabelName = "server"
+)
+
+var cfg = new(config)
+var setByUserMap = make(map[string]bool)
+
+func init() {
+	kingpin.CommandLine.PreAction(setByUserFlagAction())
+}
+
+func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
+	executed := false
+
+	return func(pc *kingpin.ParseContext) error {
+		if executed {
+			return nil
+		}
+
+		for _, elem := range pc.Elements {
+			if elem.Clause == nil {
+				continue
+			}
+
+			flagClause, ok := elem.Clause.(*kingpin.FlagClause)
+			if !ok || flagClause == nil {
+				continue
+			}
+
+			setByUserMap[flagClause.Model().Name] = true
+		}
+
+		executed = true
+		return nil
+	}
+}
+
+func main() {
+	kingpin.Version(version.Print(program))
+	kingpin.HelpFlag.Short('h')
+
+	promslogConfig := &promslog.Config{}
+	flag.AddFlags(kingpin.CommandLine, promslogConfig)
+	if os.Getenv("DEBUG") == "1" {
+		promslogConfig.Level.Set("debug")
+	}
+	kingpin.Parse()
+
+	logger := promslog.New(promslogConfig)
+	slog.SetDefault(logger)
+
+	err := ini.MapTo(cfg, *configPath)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Load config file %s failed: %s", *configPath, err.Error()))
+		os.Exit(1)
+	}
+
+	// override flag value with config value
+	// if it's not set
+	overrideFlags()
+
+	if *onlyDumpMaps {
+		dumpMaps()
+		return
+	}
+
+	dsn, err := getDataSources()
+	if err != nil {
+		slog.Error("Failed reading data sources", "err", err.Error())
+		os.Exit(1)
+	}
+
+	if len(dsn) == 0 {
+		slog.Error("couldn't find environment variables describing the datasource to use")
+		os.Exit(1)
+	}
+
+	opts := []ExporterOpt{
+		DisableDefaultMetrics(*disableDefaultMetrics),
+		DisableSettingsMetrics(*disableSettingsMetrics),
+		AutoDiscoverDatabases(*autoDiscoverDatabases),
+		WithUserQueriesPath(*queriesPath),
+		WithConstantLabels(*constantLabelsList),
+		ExcludeDatabases(*excludeDatabases),
+		IncludeDatabases(*includeDatabases),
+	}
+
+	exporter := NewExporter(dsn, opts...)
+	defer func() {
+		exporter.servers.Close()
+	}()
+
+	handlerFunc := newHandler(exporter)
+	http.Handle(*metricsPath, promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer, handlerFunc))
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8") // nolint: errcheck
+		w.Write([]byte(`<html>
+		<head><title>Postgres exporter</title></head>
+		<body>
+		<h1>Postgres exporter</h1>
+		<p><a href='` + *metricsPath + `'>Metrics</a></p>
+		</body>
+		</html>
+		`))
+	})
+
+	var authC authConfig
+	if *webAuthFile != "" {
+		authConfigBytes, err := os.ReadFile(*webAuthFile)
+		if err != nil {
+			logger.Error(err.Error())
+			os.Exit(1)
+		}
+		if err := yaml.Unmarshal(authConfigBytes, &authC); err != nil {
+			logger.Error(err.Error())
+			os.Exit(1)
+		}
+	}
+
+	tlsMinVer := (web.TLSVersion)(tls.VersionTLS12)
+	tlsMaxVer := (web.TLSVersion)(tls.VersionTLS13)
+	if tlsMinVersion != nil && *tlsMinVersion != "" {
+		if err := yaml.Unmarshal([]byte(*tlsMinVersion), &tlsMinVer); err != nil {
+			logger.Error(fmt.Sprintf("Unsupported tls minimum version: %s", *tlsMinVersion))
+			os.Exit(1)
+		}
+	}
+	if tlsMaxVersion != nil && *tlsMaxVersion != "" {
+		if err := yaml.Unmarshal([]byte(*tlsMaxVersion), &tlsMaxVer); err != nil {
+			logger.Error(fmt.Sprintf("Unsupported tls maximum version: %s", *tlsMaxVersion))
+			os.Exit(1)
+		}
+	}
+
+	cipherSuites := []web.Cipher{}
+	if tlsCipherSuites != nil && len(*tlsCipherSuites) != 0 {
+		allCipherSuites := append(tls.CipherSuites(), tls.InsecureCipherSuites()...)
+		for _, tlsCipherSuite := range *tlsCipherSuites {
+			var cipherSuite *tls.CipherSuite
+			for _, v := range allCipherSuites {
+				if v.Name == tlsCipherSuite {
+					cipherSuite = v
+					break
+				}
+			}
+			if cipherSuite == nil {
+				logger.Error(fmt.Sprintf("Unsupported cipher suite: %s", tlsCipherSuite))
+				os.Exit(1)
+			}
+			cipherSuites = append(cipherSuites, web.Cipher(cipherSuite.ID))
+		}
+	}
+
+	prometheusWebConfig := prometheusWebConfig{
+		TLSConfig: prometheusTLSConfig{
+			MinVersion:   &tlsMinVer,
+			MaxVersion:   &tlsMaxVer,
+			CipherSuites: cipherSuites,
+		},
+	}
+	if authC.ServerUser != "" {
+		hashedPsw, err := bcrypt.GenerateFromPassword([]byte(authC.ServerPassword), 0)
+		if err != nil {
+			logger.Error(err.Error())
+			os.Exit(1)
+		}
+		prometheusWebConfig.Users = map[string]string{
+			authC.ServerUser: string(hashedPsw),
+		}
+	}
+	if *sslCertFile != "" || *sslKeyFile != "" {
+		prometheusWebConfig.TLSConfig.TLSCertPath = *sslCertFile
+		prometheusWebConfig.TLSConfig.TLSKeyPath = *sslKeyFile
+	}
+
+	if *webConfigFile == "" {
+		logger.Error("Use web.config.file flag/config to tell the location of prometheus web file")
+		os.Exit(1)
+	}
+	webConfigBytes, err := yaml.Marshal(prometheusWebConfig)
+	if err != nil {
+		logger.Error(err.Error())
+		os.Exit(1)
+	}
+	if err = os.WriteFile(*webConfigFile, webConfigBytes, 0600); err != nil {
+		logger.Error(err.Error())
+		os.Exit(1)
+	}
+
+	srv := &http.Server{}
+	toolkitFlags := &web.FlagConfig{
+		WebSystemdSocket:   systemdSocket,
+		WebListenAddresses: listenAddress,
+		WebConfigFile:      webConfigFile,
+	}
+	if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
+		logger.Error("Error starting HTTP server", "err", err)
+		os.Exit(1)
+	}
+}
+
+type config struct {
+	DSN                   string       `ini:"dsn"`
+	DisableDefaultMetrics bool         `ini:"disable-default-metrics"`
+	Dumpmaps              bool         `ini:"dumpmaps"`
+	Web                   webConfig    `ini:"web"`
+	Extend                extendConfig `ini:"extend"`
+}
+
+type webConfig struct {
+	ListenAddress string  `ini:"listen-address"`
+	MetricsPath   string  `ini:"telemetry-path"`
+	SSLCertFile   string  `ini:"ssl-cert-file"`
+	SSLKeyFile    string  `ini:"ssl-key-file"`
+	AuthFile      *string `ini:"auth-file"`
+}
+
+type extendConfig struct {
+	QueryPath string `ini:"query-path"`
+}
+
+func configVisit(visitFn func(string, string, reflect.Value)) {
+	type item struct {
+		value   reflect.Value
+		section string
+	}
+
+	items := []item{
+		{
+			value:   reflect.ValueOf(cfg).Elem(),
+			section: "",
+		},
+	}
+	for i := 0; i < len(items); i++ {
+		for j := 0; j < items[i].value.Type().NumField(); j++ {
+			fieldValue := items[i].value.Field(j)
+			fieldType := items[i].value.Type().Field(j)
+			section := items[i].section
+			key := strings.SplitN(fieldType.Tag.Get("ini"), ",", 2)[0]
+
+			if fieldValue.Kind() == reflect.Struct {
+				if fieldValue.CanAddr() {
+					if section == "" {
+						section = key
+					} else if section != key {
+						section = fmt.Sprintf("%s.%s", section, key)
+					}
+
+					items = append(items, item{
+						value:   fieldValue.Addr().Elem(),
+						section: section,
+					})
+				}
+				continue
+			} else if fieldValue.Kind() == reflect.Ptr && fieldValue.Type().Elem().Kind() == reflect.String && fieldValue.IsNil() {
+				continue
+			}
+
+			visitFn(section, key, fieldValue)
+		}
+	}
+}
+
+func overrideFlags() {
+	configVisit(func(section, key string, fieldValue reflect.Value) {
+		flagKey := fmt.Sprintf("%s.%s", section, key)
+		if section == "" {
+			flagKey = key
+		}
+
+		setByUser := setByUserMap[flagKey]
+		kingpinF := kingpin.CommandLine.GetFlag(flagKey)
+		if setByUser || kingpinF == nil {
+			return
+		}
+
+		var values []reflect.Value
+		if fieldValue.Kind() == reflect.Slice {
+			for i := 0; i < fieldValue.Len(); i++ {
+				values = append(values, fieldValue.Index(i))
+			}
+		} else {
+			values = []reflect.Value{fieldValue}
+		}
+
+		for i := range values {
+			switch values[i].Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Float32, reflect.Int64:
+				kingpinF.Model().Value.Set(strconv.FormatInt(values[i].Int(), 10))
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				kingpinF.Model().Value.Set(strconv.FormatUint(values[i].Uint(), 10))
+			case reflect.Bool:
+				kingpinF.Model().Value.Set(strconv.FormatBool(values[i].Bool()))
+			case reflect.Ptr:
+				if !values[i].IsNil() {
+					if values[i].Elem().Kind() == reflect.Bool {
+						kingpinF.Model().Value.Set(strconv.FormatBool(values[i].Elem().Bool()))
+					} else {
+						kingpinF.Model().Value.Set(values[i].Elem().String())
+					}
+				}
+			default:
+				kingpinF.Model().Value.Set(values[i].String())
+			}
+		}
+	})
+}
+
+func newHandler(exporter *Exporter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		registry := prometheus.NewRegistry()
+		registry.MustRegister(exporter)
+
+		gatherers := prometheus.Gatherers{
+			prometheus.DefaultGatherer,
+			registry,
+		}
+
+		// Delegate http serving to Prometheus client library, which will call collector.Collect.
+		h := promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{})
+		h.ServeHTTP(w, r)
+	}
+}
+
+type authConfig struct {
+	ServerUser     string `yaml:"server_user,omitempty"`
+	ServerPassword string `yaml:"server_password,omitempty"`
+}
+
+type prometheusWebConfig struct {
+	TLSConfig prometheusTLSConfig `yaml:"tls_server_config"`
+	Users     map[string]string   `yaml:"basic_auth_users"`
+}
+
+type prometheusTLSConfig struct {
+	TLSCertPath  string          `yaml:"cert_file"`
+	TLSKeyPath   string          `yaml:"key_file"`
+	MinVersion   *web.TLSVersion `yaml:"min_version"`
+	MaxVersion   *web.TLSVersion `yaml:"max_version"`
+	CipherSuites []web.Cipher    `yaml:"cipher_suites,omitempty"`
+}
+
+// this function is for translating single-hyphen flags into long flags,
+// to make it compatible with earily PMM/SSM version of node_exporter
+func convertFlagAction(short rune) func(ctx *kingpin.ParseContext) error {
+	convertedMap := make(map[rune]bool)
+
+	return func(pc *kingpin.ParseContext) error {
+		if convertedMap[short] {
+			return nil
+		}
+
+		for _, elem := range pc.Elements {
+			if elem.Clause == nil {
+				continue
+			}
+
+			flagClause, ok := elem.Clause.(*kingpin.FlagClause)
+			if !ok || flagClause.Model().Short != short {
+				continue
+			}
+
+			ctx, err := kingpin.CommandLine.ParseContext([]string{fmt.Sprintf("--%c%s", short, *elem.Value)})
+			if err != nil && ctx != nil && len(ctx.Elements) > 0 && ctx.Elements[0].Clause != nil {
+				// with standard flag package, single-hyphen bool flag is in format
+				// '-<name>=<bool>', this code block here tries to translate it into
+				// kingpin long bool flag
+
+				clause, ok := ctx.Elements[0].Clause.(*kingpin.FlagClause)
+				if !ok || !clause.Model().IsBoolFlag() {
+					return err
+				}
+
+				boolStrs := strings.Split(*elem.Value, "=")
+				if len(boolStrs) == 1 {
+					return err
+				}
+
+				var boolValue bool
+				boolValue, err = strconv.ParseBool(boolStrs[len(boolStrs)-1])
+				if err != nil {
+					return err
+				}
+
+				if boolValue {
+					ctx, err = kingpin.CommandLine.ParseContext([]string{fmt.Sprintf("--%s", clause.Model().Name)})
+				} else {
+					ctx, err = kingpin.CommandLine.ParseContext([]string{fmt.Sprintf("--no-%s", clause.Model().Name)})
+				}
+			}
+			if err != nil || ctx == nil || len(ctx.Elements) == 0 || ctx.Elements[0].Clause == nil {
+				return err
+			}
+
+			flag, ok := ctx.Elements[0].Clause.(*kingpin.FlagClause)
+			if !ok {
+				return fmt.Errorf("unknow flag")
+			}
+
+			setByUserMap[flag.Model().Name] = true
+			if err = flag.Model().Value.Set(*ctx.Elements[0].Value); err != nil {
+				return err
+			}
+		}
+
+		convertedMap[short] = true
+		return nil
+	}
+}
