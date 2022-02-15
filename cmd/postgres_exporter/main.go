@@ -25,12 +25,14 @@ import (
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/common/promslog/flag"
 	"github.com/prometheus/common/version"
 	"github.com/prometheus/exporter-toolkit/web"
+	"github.com/shatteredsilicon/postgres_exporter/collector"
 	"go.yaml.in/yaml/v2"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
@@ -180,8 +182,8 @@ func main() {
 	}
 	kingpin.Parse()
 
-	logger := promslog.New(promslogConfig)
-	slog.SetDefault(logger)
+	slogger := promslog.New(promslogConfig)
+	slog.SetDefault(slogger)
 
 	err := ini.MapTo(cfg, *configPath)
 	if err != nil {
@@ -224,8 +226,16 @@ func main() {
 		exporter.servers.Close()
 	}()
 
-	handlerFunc := newHandler(exporter)
-	http.Handle(*metricsPath, promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer, handlerFunc))
+	prometheus.MustRegister(exporter)
+
+	pe, err := collector.NewPostgresCollector(logger, dsn)
+	if err != nil {
+		level.Error(logger).Log("msg", "Failed to create PostgresCollector", "err", err.Error())
+		os.Exit(1)
+	}
+	prometheus.MustRegister(pe)
+
+	http.Handle(*metricsPath, promhttp.Handler())
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8") // nolint: errcheck
 		w.Write([]byte(`<html>
@@ -242,11 +252,11 @@ func main() {
 	if *webAuthFile != "" {
 		authConfigBytes, err := os.ReadFile(*webAuthFile)
 		if err != nil {
-			logger.Error(err.Error())
+			slog.Error(err.Error())
 			os.Exit(1)
 		}
 		if err := yaml.Unmarshal(authConfigBytes, &authC); err != nil {
-			logger.Error(err.Error())
+			slog.Error(err.Error())
 			os.Exit(1)
 		}
 	}
@@ -255,13 +265,13 @@ func main() {
 	tlsMaxVer := (web.TLSVersion)(tls.VersionTLS13)
 	if tlsMinVersion != nil && *tlsMinVersion != "" {
 		if err := yaml.Unmarshal([]byte(*tlsMinVersion), &tlsMinVer); err != nil {
-			logger.Error(fmt.Sprintf("Unsupported tls minimum version: %s", *tlsMinVersion))
+			slog.Error(fmt.Sprintf("Unsupported tls minimum version: %s", *tlsMinVersion))
 			os.Exit(1)
 		}
 	}
 	if tlsMaxVersion != nil && *tlsMaxVersion != "" {
 		if err := yaml.Unmarshal([]byte(*tlsMaxVersion), &tlsMaxVer); err != nil {
-			logger.Error(fmt.Sprintf("Unsupported tls maximum version: %s", *tlsMaxVersion))
+			slog.Error(fmt.Sprintf("Unsupported tls maximum version: %s", *tlsMaxVersion))
 			os.Exit(1)
 		}
 	}
@@ -278,7 +288,7 @@ func main() {
 				}
 			}
 			if cipherSuite == nil {
-				logger.Error(fmt.Sprintf("Unsupported cipher suite: %s", tlsCipherSuite))
+				slog.Error(fmt.Sprintf("Unsupported cipher suite: %s", tlsCipherSuite))
 				os.Exit(1)
 			}
 			cipherSuites = append(cipherSuites, web.Cipher(cipherSuite.ID))
@@ -295,7 +305,7 @@ func main() {
 	if authC.ServerUser != "" {
 		hashedPsw, err := bcrypt.GenerateFromPassword([]byte(authC.ServerPassword), 0)
 		if err != nil {
-			logger.Error(err.Error())
+			slog.Error(err.Error())
 			os.Exit(1)
 		}
 		prometheusWebConfig.Users = map[string]string{
@@ -308,16 +318,16 @@ func main() {
 	}
 
 	if *webConfigFile == "" {
-		logger.Error("Use web.config.file flag/config to tell the location of prometheus web file")
+		slog.Error("Use web.config.file flag/config to tell the location of prometheus web file")
 		os.Exit(1)
 	}
 	webConfigBytes, err := yaml.Marshal(prometheusWebConfig)
 	if err != nil {
-		logger.Error(err.Error())
+		slog.Error(err.Error())
 		os.Exit(1)
 	}
 	if err = os.WriteFile(*webConfigFile, webConfigBytes, 0600); err != nil {
-		logger.Error(err.Error())
+		slog.Error(err.Error())
 		os.Exit(1)
 	}
 
@@ -327,8 +337,8 @@ func main() {
 		WebListenAddresses: listenAddress,
 		WebConfigFile:      webConfigFile,
 	}
-	if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
-		logger.Error("Error starting HTTP server", "err", err)
+	if err := web.ListenAndServe(srv, toolkitFlags, slogger); err != nil {
+		slog.Error("Error starting HTTP server", "err", err)
 		os.Exit(1)
 	}
 }
@@ -438,22 +448,6 @@ func overrideFlags() {
 			}
 		}
 	})
-}
-
-func newHandler(exporter *Exporter) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		registry := prometheus.NewRegistry()
-		registry.MustRegister(exporter)
-
-		gatherers := prometheus.Gatherers{
-			prometheus.DefaultGatherer,
-			registry,
-		}
-
-		// Delegate http serving to Prometheus client library, which will call collector.Collect.
-		h := promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{})
-		h.ServeHTTP(w, r)
-	}
 }
 
 type authConfig struct {
