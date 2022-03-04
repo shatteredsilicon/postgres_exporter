@@ -33,12 +33,19 @@ import (
 	"github.com/prometheus/common/version"
 	"github.com/prometheus/exporter-toolkit/web"
 	"github.com/shatteredsilicon/postgres_exporter/collector"
+	"github.com/shatteredsilicon/postgres_exporter/config"
 	"go.yaml.in/yaml/v2"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
 )
 
 var (
+	c = config.ConfigHandler{
+		Config: &config.Config{},
+	}
+
+	configFile = kingpin.Flag("config.file", "Promehteus exporter configuration file.").Default("postres_exporter.yml").String()
+
 	configPath = kingpin.Flag(
 		"config",
 		"Path of config file",
@@ -138,7 +145,7 @@ const (
 	serverLabelName = "server"
 )
 
-var cfg = new(config)
+var cfg = new(conf)
 var setByUserMap = make(map[string]bool)
 
 func init() {
@@ -198,6 +205,11 @@ func main() {
 	if *onlyDumpMaps {
 		dumpMaps()
 		return
+	}
+
+	if err := c.ReloadConfig(*configFile, logger); err != nil {
+		// This is not fatal, but it means that auth must be provided for every dsn.
+		level.Error(logger).Log("msg", "Error loading config", "err", err)
 	}
 
 	dsns, err := getDataSources()
@@ -354,7 +366,7 @@ func main() {
 	}
 }
 
-type config struct {
+type conf struct {
 	DSN                   string       `ini:"dsn"`
 	DisableDefaultMetrics bool         `ini:"disable-default-metrics"`
 	Dumpmaps              bool         `ini:"dumpmaps"`
