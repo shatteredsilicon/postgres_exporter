@@ -44,7 +44,7 @@ var (
 		Config: &config.Config{},
 	}
 
-	configFile = kingpin.Flag("config.file", "Promehteus exporter configuration file.").Default("postres_exporter.yml").String()
+	configFile = kingpin.Flag("config.file", "Postgres exporter configuration file.").Default("postgres_exporter.yml").String()
 
 	configPath = kingpin.Flag(
 		"config",
