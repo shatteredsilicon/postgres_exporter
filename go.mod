@@ -4,7 +4,7 @@ go 1.25.10
 
 require (
 	github.com/alecthomas/kingpin/v2 v2.4.0
-	github.com/blang/semver v3.5.1+incompatible
+	github.com/blang/semver/v4 v4.0.0
 	github.com/go-kit/log v0.2.1
 	github.com/lib/pq v1.10.9
 	github.com/prometheus/client_golang v1.20.4
