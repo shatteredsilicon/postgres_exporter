@@ -356,7 +356,7 @@ func main() {
 		WebConfigFile:      webConfigFile,
 	}
 	if err := web.ListenAndServe(srv, toolkitFlags, slogger); err != nil {
-		slog.Error("Error starting HTTP server", "err", err)
+		slog.Error("Error running HTTP server", "err", err)
 	}
 }
 

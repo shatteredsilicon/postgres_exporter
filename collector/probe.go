@@ -19,8 +19,8 @@ import (
 	"sync"
 
 	"github.com/go-kit/log"
-	"github.com/prometheus-community/postgres_exporter/config"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/shatteredsilicon/postgres_exporter/config"
 )
 
 type ProbeCollector struct {
