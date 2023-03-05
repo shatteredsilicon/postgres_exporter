@@ -18,9 +18,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"log/slog"
 	"math"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -668,7 +668,7 @@ func (e *Exporter) checkMapVersions(ch chan<- prometheus.Metric, server *Server)
 			e.userQueriesError.Reset()
 
 			// Calculate the hashsum of the useQueries
-			userQueriesData, err := ioutil.ReadFile(e.userQueriesPath)
+			userQueriesData, err := os.ReadFile(e.userQueriesPath)
 			if err != nil {
 				slog.Error("Failed to reload user queries: "+e.userQueriesPath, "err", err)
 				e.userQueriesError.WithLabelValues(e.userQueriesPath, "").Set(1)
