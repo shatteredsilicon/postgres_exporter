@@ -97,7 +97,7 @@ var (
 
 	queriesPath = kingpin.Flag(
 		"extend.query-path",
-		"Path to custom queries to run.",
+		"Path to custom queries to run. (DEPRECATED)",
 	).Default("").Envar("PG_EXPORTER_EXTEND_QUERY_PATH").String()
 
 	onlyDumpMaps = kingpin.Flag(
@@ -220,6 +220,10 @@ func main() {
 
 	excludedDatabases := strings.Split(*excludeDatabases, ",")
 	logger.Log("msg", "Excluded databases", "databases", fmt.Sprintf("%v", excludedDatabases))
+
+	if *queriesPath != "" {
+		level.Warn(logger).Log("msg", "The extend queries.yaml config is DEPRECATD", "file", *queriesPath)
+	}
 
 	opts := []ExporterOpt{
 		DisableDefaultMetrics(*disableDefaultMetrics),
