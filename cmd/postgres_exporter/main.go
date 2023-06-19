@@ -92,7 +92,7 @@ var (
 	).Default("false").Envar("PG_EXPORTER_DISABLE_SETTINGS_METRICS").Bool()
 	autoDiscoverDatabases = kingpin.Flag(
 		"auto-discover-databases",
-		"Whether to discover the databases on a server dynamically.",
+		"Whether to discover the databases on a server dynamically. (DEPRECATED)",
 	).Default("false").Envar("PG_EXPORTER_AUTO_DISCOVER_DATABASES").Bool()
 
 	queriesPath = kingpin.Flag(
@@ -107,15 +107,15 @@ var (
 
 	constantLabelsList = kingpin.Flag(
 		"constantLabels",
-		"A list of label=value separated by comma(,).",
+		"A list of label=value separated by comma(,). (DEPRECATED)",
 	).Default("").Envar("PG_EXPORTER_CONSTANT_LABELS").String()
 	excludeDatabases = kingpin.Flag(
 		"exclude-databases",
-		"A list of databases to remove when autoDiscoverDatabases is enabled",
+		"A list of databases to remove when autoDiscoverDatabases is enabled (DEPRECATED)",
 	).Default("").Envar("PG_EXPORTER_EXCLUDE_DATABASES").String()
 	includeDatabases = kingpin.Flag(
 		"include-databases",
-		"A list of databases to include when autoDiscoverDatabases is enabled",
+		"A list of databases to include when autoDiscoverDatabases is enabled (DEPRECATED)",
 	).Default("").Envar("PG_EXPORTER_INCLUDE_DATABASES").String()
 	metricPrefix = kingpin.Flag(
 		"metric-prefix",
@@ -223,6 +223,14 @@ func main() {
 
 	if *queriesPath != "" {
 		level.Warn(logger).Log("msg", "The extend queries.yaml config is DEPRECATD", "file", *queriesPath)
+	}
+
+	if *autoDiscoverDatabases || *excludeDatabases != "" || *includeDatabases != "" {
+		level.Warn(logger).Log("msg", "Scraping additional databases via auto discovery is DEPRECATD")
+	}
+
+	if *constantLabelsList != "" {
+		level.Warn(logger).Log("msg", "Constant lables on all metrics is DEPRECATD")
 	}
 
 	opts := []ExporterOpt{
