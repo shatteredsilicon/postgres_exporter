@@ -24,9 +24,8 @@ import (
 	"strings"
 
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
+	versioncollector "github.com/prometheus/client_golang/prometheus/collectors/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/common/promslog/flag"
@@ -127,7 +126,7 @@ var (
 	_ = kingpin.Flag("e", "").Hidden().Short('e').Action(convertFlagAction('e')).Strings()
 	_ = kingpin.Flag("t", "").Hidden().Short('t').Action(convertFlagAction('t')).Strings()
 
-	logger = log.NewNopLogger()
+	logger = promslog.NewNopLogger()
 )
 
 // Metric name parts.
@@ -189,8 +188,8 @@ func main() {
 	}
 	kingpin.Parse()
 
-	slogger := promslog.New(promslogConfig)
-	slog.SetDefault(slogger)
+	logger := promslog.New(promslogConfig)
+	slog.SetDefault(logger)
 
 	err := ini.MapTo(cfg, *configPath)
 	if err != nil {
@@ -209,28 +208,28 @@ func main() {
 
 	if err := c.ReloadConfig(*configFile, logger); err != nil {
 		// This is not fatal, but it means that auth must be provided for every dsn.
-		level.Warn(logger).Log("msg", "Error loading config", "err", err)
+		logger.Warn("Error loading config", "err", err)
 	}
 
 	dsns, err := getDataSources()
 	if err != nil {
-		slog.Error("Failed reading data sources", "err", err.Error())
+		logger.Error("Failed reading data sources", "err", err.Error())
 		os.Exit(1)
 	}
 
 	excludedDatabases := strings.Split(*excludeDatabases, ",")
-	level.Info(logger).Log("msg", "Excluded databases", "databases", fmt.Sprintf("%v", excludedDatabases))
+	logger.Info("Excluded databases", "databases", fmt.Sprintf("%v", excludedDatabases))
 
 	if *queriesPath != "" {
-		level.Warn(logger).Log("msg", "The extended queries.yaml config is DEPRECATED", "file", *queriesPath)
+		logger.Warn("The extended queries.yaml config is DEPRECATED", "file", *queriesPath)
 	}
 
 	if *autoDiscoverDatabases || *excludeDatabases != "" || *includeDatabases != "" {
-		level.Warn(logger).Log("msg", "Scraping additional databases via auto discovery is DEPRECATED")
+		logger.Warn("Scraping additional databases via auto discovery is DEPRECATED")
 	}
 
 	if *constantLabelsList != "" {
-		level.Warn(logger).Log("msg", "Constant labels on all metrics is DEPRECATED")
+		logger.Warn("Constant labels on all metrics is DEPRECATED")
 	}
 
 	opts := []ExporterOpt{
@@ -248,6 +247,8 @@ func main() {
 		exporter.servers.Close()
 	}()
 
+	prometheus.MustRegister(versioncollector.NewCollector(exporterName))
+
 	prometheus.MustRegister(exporter)
 
 	// TODO(@sysadmind): Remove this with multi-target support. We are removing multiple DSN support
@@ -263,7 +264,7 @@ func main() {
 		[]string{},
 	)
 	if err != nil {
-		level.Warn(logger).Log("msg", "Failed to create PostgresCollector", "err", err.Error())
+		logger.Warn("Failed to create PostgresCollector", "err", err.Error())
 	} else {
 		prometheus.MustRegister(pe)
 	}
@@ -284,7 +285,7 @@ func main() {
 		}
 		landingPage, err := web.NewLandingPage(landingConfig)
 		if err != nil {
-			level.Error(logger).Log("err", err)
+			logger.Error("error creating landing page", "err", err)
 			os.Exit(1)
 		}
 		http.Handle("/", landingPage)
@@ -381,7 +382,7 @@ func main() {
 		WebListenAddresses: listenAddress,
 		WebConfigFile:      webConfigFile,
 	}
-	if err := web.ListenAndServe(srv, toolkitFlags, slogger); err != nil {
+	if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
 		slog.Error("Error running HTTP server", "err", err)
 	}
 }
