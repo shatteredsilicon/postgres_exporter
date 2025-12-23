@@ -121,6 +121,10 @@ var (
 		"metric-prefix",
 		"A metric prefix can be used to have non-default (not \"pg\") prefixes for each of the metrics",
 	).Default("pg").Envar("PG_EXPORTER_METRIC_PREFIX").String()
+	collectionTimeout = kingpin.Flag(
+		"collection-timeout",
+		"Timeout for collecting the statistics when the database is slow",
+	).Default("1m").Envar("PG_EXPORTER_COLLECTION_TIMEOUT").String()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -263,7 +267,7 @@ func main() {
 		excludedDatabases,
 		dsn,
 		[]string{},
-	)
+		collector.WithCollectionTimeout(*collectionTimeout))
 	if err != nil {
 		logger.Warn("Failed to create PostgresCollector", "err", err.Error())
 	} else {
