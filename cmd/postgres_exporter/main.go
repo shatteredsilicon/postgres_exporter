@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/exporter-toolkit/web"
 	"github.com/shatteredsilicon/postgres_exporter/collector"
 	"github.com/shatteredsilicon/postgres_exporter/config"
+	"github.com/shatteredsilicon/postgres_exporter/exporter"
 	"go.yaml.in/yaml/v2"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
@@ -134,20 +135,8 @@ var (
 	logger = promslog.NewNopLogger()
 )
 
-// Metric name parts.
-const (
-	// Namespace for all metrics.
-	namespace = "pg"
-	// Subsystems.
-	exporter = "exporter"
-	// The name of the exporter.
-	exporterName = "postgres_exporter"
-	// Metric label used for static string data thats handy to send to Prometheus
-	// e.g. version
-	staticLabelName = "static"
-	// Metric label used for server identification.
-	serverLabelName = "server"
-)
+// The name of the exporter.
+const exporterName = "postgres_exporter"
 
 var cfg = new(conf)
 var setByUserMap = make(map[string]bool)
@@ -183,7 +172,7 @@ func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
 }
 
 func main() {
-	kingpin.Version(version.Print(program))
+	kingpin.Version(version.Print("postgres_exporter"))
 	kingpin.HelpFlag.Short('h')
 
 	promslogConfig := &promslog.Config{}
@@ -207,7 +196,7 @@ func main() {
 	overrideFlags()
 
 	if *onlyDumpMaps {
-		dumpMaps()
+		exporter.DumpMaps()
 		return
 	}
 
@@ -216,7 +205,7 @@ func main() {
 		logger.Warn("Error loading config", "err", err)
 	}
 
-	dsns, err := getDataSources()
+	dsns, err := exporter.GetDataSources()
 	if err != nil {
 		logger.Error("Failed reading data sources", "err", err.Error())
 		os.Exit(1)
@@ -237,19 +226,20 @@ func main() {
 		logger.Warn("Constant labels on all metrics is DEPRECATED")
 	}
 
-	opts := []ExporterOpt{
-		DisableDefaultMetrics(*disableDefaultMetrics),
-		DisableSettingsMetrics(*disableSettingsMetrics),
-		AutoDiscoverDatabases(*autoDiscoverDatabases),
-		WithUserQueriesPath(*queriesPath),
-		WithConstantLabels(*constantLabelsList),
-		ExcludeDatabases(excludedDatabases),
-		IncludeDatabases(*includeDatabases),
+	opts := []exporter.ExporterOpt{
+		exporter.DisableDefaultMetrics(*disableDefaultMetrics),
+		exporter.DisableSettingsMetrics(*disableSettingsMetrics),
+		exporter.AutoDiscoverDatabases(*autoDiscoverDatabases),
+		exporter.WithUserQueriesPath(*queriesPath),
+		exporter.WithConstantLabels(*constantLabelsList),
+		exporter.ExcludeDatabases(excludedDatabases),
+		exporter.IncludeDatabases(*includeDatabases),
+		exporter.WithMetricPrefix(*metricPrefix),
 	}
 
-	exporter := NewExporter(dsns, opts...)
+	exporter := exporter.NewExporter(dsns, logger, opts...)
 	defer func() {
-		exporter.servers.Close()
+		exporter.CloseServers()
 	}()
 
 	prometheus.MustRegister(versioncollector.NewCollector(exporterName))
