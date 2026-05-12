@@ -41,9 +41,7 @@ import (
 )
 
 var (
-	c = config.Handler{
-		Config: &config.Config{},
-	}
+	c = newConfigHandler()
 
 	configFile = kingpin.Flag("config.file", "Postgres exporter configuration file.").Default("postgres_exporter.yml").String()
 
@@ -169,6 +167,14 @@ func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
 		executed = true
 		return nil
 	}
+}
+
+func newConfigHandler() *config.Handler {
+	handler, err := config.NewHandler(prometheus.DefaultRegisterer)
+	if err != nil {
+		panic(err)
+	}
+	return handler
 }
 
 func main() {
