@@ -85,10 +85,6 @@ var (
 		"disable-default-metrics",
 		"Do not include default metrics.",
 	).Default("false").Envar("PG_EXPORTER_DISABLE_DEFAULT_METRICS").Bool()
-	disableSettingsMetrics = kingpin.Flag(
-		"disable-settings-metrics",
-		"Do not include pg_settings metrics.",
-	).Default("false").Envar("PG_EXPORTER_DISABLE_SETTINGS_METRICS").Bool()
 	autoDiscoverDatabases = kingpin.Flag(
 		"auto-discover-databases",
 		"Whether to discover the databases on a server dynamically. (DEPRECATED)",
@@ -234,7 +230,6 @@ func main() {
 
 	opts := []exporter.ExporterOpt{
 		exporter.DisableDefaultMetrics(*disableDefaultMetrics),
-		exporter.DisableSettingsMetrics(*disableSettingsMetrics),
 		exporter.AutoDiscoverDatabases(*autoDiscoverDatabases),
 		exporter.WithUserQueriesPath(*queriesPath),
 		exporter.WithConstantLabels(*constantLabelsList),
