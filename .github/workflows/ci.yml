@@ -13,14 +13,16 @@ jobs:
       # should also be updated.
       image: quay.io/prometheus/golang-builder:1.25-base
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - uses: prometheus/promci-setup@5af30ba8c199a91d6c04ebdc3c48e630e355f62d # v0.1.0
       - run: make test
       - run: make GO_ONLY=1 SKIP_GOLANGCI_LINT=1
-  integration_tests:
-    name: Integration tests
+      - run: git diff --exit-code
+
+  build:
+    name: Build
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -82,9 +84,8 @@ jobs:
           parallelism: 12
           thread: ${{ matrix.thread }}
 
-  publish_main:
-    # https://github.com/prometheus/promci/blob/52c7012f5f0070d7281b8db4a119e21341d43c91/actions/publish_main/action.yml
-    name: Publish main branch artifacts
+  publish_default:
+    name: Publish default branch artifacts
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -99,6 +100,7 @@ jobs:
           docker_hub_organization: prometheuscommunity
           docker_hub_login: ${{ secrets.docker_hub_login }}
           docker_hub_password: ${{ secrets.docker_hub_password }}
+          ghcr_io_organization: prometheus-community
           ghcr_io_password: ${{ github.token }}
           quay_io_organization: prometheuscommunity
           quay_io_login: ${{ secrets.quay_io_login }}
@@ -119,6 +121,7 @@ jobs:
           docker_hub_organization: prometheuscommunity
           docker_hub_login: ${{ secrets.docker_hub_login }}
           docker_hub_password: ${{ secrets.docker_hub_password }}
+          ghcr_io_organization: prometheus-community
           ghcr_io_password: ${{ github.token }}
           quay_io_organization: prometheuscommunity
           quay_io_login: ${{ secrets.quay_io_login }}
