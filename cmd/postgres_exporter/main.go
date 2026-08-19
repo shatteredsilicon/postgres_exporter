@@ -21,11 +21,14 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	prometheuscollectors "github.com/prometheus/client_golang/prometheus/collectors"
 	versioncollector "github.com/prometheus/client_golang/prometheus/collectors/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
@@ -41,8 +44,6 @@ import (
 )
 
 var (
-	c = newConfigHandler()
-
 	configFile = kingpin.Flag("config.file", "Postgres exporter configuration file.").Default("postgres_exporter.yml").String()
 
 	configPath = kingpin.Flag(
@@ -126,7 +127,9 @@ var (
 	_ = kingpin.Flag("e", "").Hidden().Short('e').Action(convertFlagAction('e')).Strings()
 	_ = kingpin.Flag("t", "").Hidden().Short('t').Action(convertFlagAction('t')).Strings()
 
-	logger = promslog.NewNopLogger()
+	logger              = promslog.NewNopLogger()
+	collectorFlags      = newCollectorFlags()
+	statStatementsFlags = newPGStatStatementsFlags()
 )
 
 // The name of the exporter.
@@ -165,12 +168,61 @@ func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
 	}
 }
 
-func newConfigHandler() *config.Handler {
-	handler, err := config.NewHandler(prometheus.DefaultRegisterer)
-	if err != nil {
-		panic(err)
+type collectorFlagSet map[string]*bool
+
+type pgStatStatementsFlags struct {
+	includeQuery     *bool
+	queryLength      *uint
+	limit            *uint
+	excludeDatabases *string
+	excludeUsers     *string
+}
+
+func newCollectorFlags() collectorFlagSet {
+	defaults := config.DefaultCollectorConfig()
+	names := make([]string, 0, len(defaults))
+	for name := range defaults {
+		names = append(names, name)
 	}
-	return handler
+	sort.Strings(names)
+
+	flags := make(collectorFlagSet, len(defaults))
+	for _, name := range names {
+		helpDefaultState := "disabled"
+		if defaults[name] {
+			helpDefaultState = "enabled"
+		}
+		flags[name] = kingpin.Flag(
+			"collector."+name,
+			fmt.Sprintf("Enable the %s collector (default: %s).", name, helpDefaultState),
+		).Default(fmt.Sprintf("%v", defaults[name])).Bool()
+	}
+	return flags
+}
+
+func newPGStatStatementsFlags() pgStatStatementsFlags {
+	return pgStatStatementsFlags{
+		includeQuery: kingpin.Flag(
+			"collector.stat_statements.include_query",
+			"Enable selecting statement query together with queryId. (default: disabled)",
+		).Default(strconv.FormatBool(config.DefaultPGStatStatementsIncludeQuery)).Bool(),
+		queryLength: kingpin.Flag(
+			"collector.stat_statements.query_length",
+			"Maximum length of the statement text.",
+		).Default(strconv.FormatUint(uint64(config.DefaultPGStatStatementsQueryLength), 10)).Uint(),
+		limit: kingpin.Flag(
+			"collector.stat_statements.limit",
+			"Maximum number of statements to return.",
+		).Default(fmt.Sprintf("%d", config.DefaultPGStatStatementsLimit)).Uint(),
+		excludeDatabases: kingpin.Flag(
+			"collector.stat_statements.exclude_databases",
+			"Comma-separated list of database names to exclude. (default: none)",
+		).Default("").String(),
+		excludeUsers: kingpin.Flag(
+			"collector.stat_statements.exclude_users",
+			"Comma-separated list of user names to exclude. (default: none)",
+		).Default("").String(),
+	}
 }
 
 func main() {
@@ -202,7 +254,14 @@ func main() {
 		return
 	}
 
-	if err := c.ReloadConfig(*configFile, logger); err != nil {
+	registry := prometheus.NewRegistry()
+	authHandler, err := config.NewHandler(registry)
+	if err != nil {
+		logger.Error("Failed to create config handler", "err", err)
+		os.Exit(1)
+	}
+
+	if err := authHandler.ReloadAuthConfig(*configFile, logger); err != nil {
 		// This is not fatal, but it means that auth must be provided for every dsn.
 		logger.Warn("Error loading config", "err", err)
 	}
@@ -213,59 +272,52 @@ func main() {
 		os.Exit(1)
 	}
 
-	excludedDatabases := strings.Split(*excludeDatabases, ",")
-	logger.Info("Excluded databases", "databases", fmt.Sprintf("%v", excludedDatabases))
+	cfg, err := buildConfig(dsns)
+	if err != nil {
+		logger.Error("Failed building config", "err", err)
+		os.Exit(1)
+	}
+	logger.Info("Excluded databases", "databases", fmt.Sprintf("%v", cfg.ExcludeDatabases))
 
-	if *queriesPath != "" {
-		logger.Warn("The extended queries.yaml config is DEPRECATED", "file", *queriesPath)
+	if cfg.UserQueriesPath != "" {
+		logger.Warn("The extended queries.yaml config is DEPRECATED", "file", cfg.UserQueriesPath)
 	}
 
-	if *autoDiscoverDatabases || *excludeDatabases != "" || *includeDatabases != "" {
+	if cfg.AutoDiscoverDatabases || *excludeDatabases != "" || *includeDatabases != "" {
 		logger.Warn("Scraping additional databases via auto discovery is DEPRECATED")
 	}
 
-	if *constantLabelsList != "" {
+	if cfg.ConstantLabels != "" {
 		logger.Warn("Constant labels on all metrics is DEPRECATED")
 	}
 
-	opts := []exporter.ExporterOpt{
-		exporter.DisableDefaultMetrics(*disableDefaultMetrics),
-		exporter.AutoDiscoverDatabases(*autoDiscoverDatabases),
-		exporter.WithUserQueriesPath(*queriesPath),
-		exporter.WithConstantLabels(*constantLabelsList),
-		exporter.ExcludeDatabases(excludedDatabases),
-		exporter.IncludeDatabases(*includeDatabases),
-		exporter.WithMetricPrefix(*metricPrefix),
+	validatedConfig, err := cfg.Validate()
+	if err != nil {
+		logger.Error("Invalid config", "err", err)
+		os.Exit(1)
 	}
 
-	exporter := exporter.NewExporter(dsns, logger, opts...)
+	pgRuntime, err := collector.NewRuntime(validatedConfig, logger)
+	if err != nil {
+		logger.Error("Failed to create runtime", "err", err)
+		os.Exit(1)
+	}
 	defer func() {
-		exporter.CloseServers()
+		if err := pgRuntime.Close(); err != nil {
+			logger.Error("Failed to close runtime", "err", err)
+		}
 	}()
 
-	prometheus.MustRegister(versioncollector.NewCollector(exporterName))
-
-	prometheus.MustRegister(exporter)
-
-	// TODO(@sysadmind): Remove this with multi-target support. We are removing multiple DSN support
-	dsn := ""
-	if len(dsns) > 0 {
-		dsn = dsns[0]
+	registry.MustRegister(
+		prometheuscollectors.NewGoCollector(),
+		prometheuscollectors.NewProcessCollector(prometheuscollectors.ProcessCollectorOpts{}),
+		versioncollector.NewCollector(exporterName),
+	)
+	for _, collector := range pgRuntime.Collectors() {
+		registry.MustRegister(collector)
 	}
 
-	pe, err := collector.NewPostgresCollector(
-		logger,
-		excludedDatabases,
-		dsn,
-		[]string{},
-		collector.WithCollectionTimeout(*collectionTimeout))
-	if err != nil {
-		logger.Warn("Failed to create PostgresCollector", "err", err.Error())
-	} else {
-		prometheus.MustRegister(pe)
-	}
-
-	http.Handle(*metricsPath, promhttp.Handler())
+	http.Handle(*metricsPath, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 
 	if *metricsPath != "/" && *metricsPath != "" {
 		landingConfig := web.LandingConfig{
@@ -287,7 +339,7 @@ func main() {
 		http.Handle("/", landingPage)
 	}
 
-	http.HandleFunc("/probe", handleProbe(logger, excludedDatabases))
+	http.HandleFunc("/probe", handleProbe(logger, authHandler, cfg))
 
 	var authC authConfig
 	if *webAuthFile != "" {
@@ -574,4 +626,61 @@ func convertFlagAction(short rune) func(ctx *kingpin.ParseContext) error {
 		convertedMap[short] = true
 		return nil
 	}
+}
+
+func buildConfig(dsns []string) (config.Config, error) {
+	parsedCollectionTimeout, err := parseCollectionTimeout(*collectionTimeout)
+	if err != nil {
+		return config.Config{}, err
+	}
+
+	cfg := config.NewConfigWithDefaults()
+	cfg.DataSourceNames = dsns
+	cfg.MetricPrefix = *metricPrefix
+	cfg.CollectionTimeout = parsedCollectionTimeout
+	cfg.DisableDefaultMetrics = *disableDefaultMetrics
+	cfg.AutoDiscoverDatabases = *autoDiscoverDatabases
+	cfg.UserQueriesPath = *queriesPath
+	cfg.ConstantLabels = *constantLabelsList
+	cfg.ExcludeDatabases = splitList(*excludeDatabases)
+	cfg.IncludeDatabases = splitList(*includeDatabases)
+	cfg.Collectors = collectorFlags.states()
+	cfg.PGStatStatements = config.PGStatStatementsConfig{
+		IncludeQuery:     *statStatementsFlags.includeQuery,
+		QueryLength:      *statStatementsFlags.queryLength,
+		Limit:            *statStatementsFlags.limit,
+		ExcludeDatabases: splitList(*statStatementsFlags.excludeDatabases),
+		ExcludeUsers:     splitList(*statStatementsFlags.excludeUsers),
+	}
+	return cfg, nil
+}
+
+func (flags collectorFlagSet) states() map[string]bool {
+	states := make(map[string]bool, len(flags))
+	for name, value := range flags {
+		states[name] = *value
+	}
+	return states
+}
+
+func splitList(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	values := strings.Split(value, ",")
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
+}
+
+func parseCollectionTimeout(value string) (time.Duration, error) {
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid collection timeout %q: %w", value, err)
+	}
+	return duration, nil
 }
