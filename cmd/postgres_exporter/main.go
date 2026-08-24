@@ -121,6 +121,10 @@ var (
 		"collection-timeout",
 		"Timeout for collecting the statistics when the database is slow",
 	).Default("1m").Envar("PG_EXPORTER_COLLECTION_TIMEOUT").String()
+	wrapLargeCounters = kingpin.Flag(
+		"wrap-large-counters",
+		"Wrap 64-bit counters at 2^53 to avoid floating point rounding.",
+	).Default("true").Bool()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -638,6 +642,7 @@ func buildConfig(dsns []string) (config.Config, error) {
 	cfg.DataSourceNames = dsns
 	cfg.MetricPrefix = *metricPrefix
 	cfg.CollectionTimeout = parsedCollectionTimeout
+	cfg.WrapLargeCounters = *wrapLargeCounters
 	cfg.DisableDefaultMetrics = *disableDefaultMetrics
 	cfg.AutoDiscoverDatabases = *autoDiscoverDatabases
 	cfg.UserQueriesPath = *queriesPath
