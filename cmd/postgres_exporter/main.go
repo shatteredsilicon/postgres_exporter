@@ -125,6 +125,10 @@ var (
 		"wrap-large-counters",
 		"Wrap 64-bit counters at 2^53 to avoid floating point rounding.",
 	).Default("true").Bool()
+	longRunningTransactionsThreshold = kingpin.Flag(
+		"collector.long_running_transactions.threshold",
+		"Minimum transaction duration to consider long running.",
+	).Default(config.DefaultLongRunningTransactionsThreshold.String()).Duration()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -650,6 +654,9 @@ func buildConfig(dsns []string) (config.Config, error) {
 	cfg.ExcludeDatabases = splitList(*excludeDatabases)
 	cfg.IncludeDatabases = splitList(*includeDatabases)
 	cfg.Collectors = collectorFlags.states()
+	cfg.LongRunningTransactions = config.LongRunningTransactionsConfig{
+		Threshold: *longRunningTransactionsThreshold,
+	}
 	cfg.PGStatStatements = config.PGStatStatementsConfig{
 		IncludeQuery:     *statStatementsFlags.includeQuery,
 		QueryLength:      *statStatementsFlags.queryLength,
