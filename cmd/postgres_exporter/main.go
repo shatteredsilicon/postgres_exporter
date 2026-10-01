@@ -90,6 +90,10 @@ var (
 		"auto-discover-databases",
 		"Whether to discover the databases on a server dynamically. (DEPRECATED)",
 	).Default("false").Envar("PG_EXPORTER_AUTO_DISCOVER_DATABASES").Bool()
+	autoDiscoverDatabasesMaxConcurrency = kingpin.Flag(
+		"auto-discover-databases.max-concurrency",
+		"Maximum number of discovered databases to scrape concurrently in a single scrape.",
+	).Default(fmt.Sprintf("%d", config.DefaultAutoDiscoverDatabasesMaxConcurrency)).Int()
 
 	queriesPath = kingpin.Flag(
 		"extend.query-path",
@@ -649,6 +653,7 @@ func buildConfig(dsns []string) (config.Config, error) {
 	cfg.WrapLargeCounters = *wrapLargeCounters
 	cfg.DisableDefaultMetrics = *disableDefaultMetrics
 	cfg.AutoDiscoverDatabases = *autoDiscoverDatabases
+	cfg.AutoDiscoverDatabasesMaxConcurrency = *autoDiscoverDatabasesMaxConcurrency
 	cfg.UserQueriesPath = *queriesPath
 	cfg.ConstantLabels = *constantLabelsList
 	cfg.ExcludeDatabases = splitList(*excludeDatabases)
