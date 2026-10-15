@@ -133,6 +133,10 @@ var (
 		"collector.long_running_transactions.threshold",
 		"Minimum transaction duration to consider long running.",
 	).Default(config.DefaultLongRunningTransactionsThreshold.String()).Duration()
+	datasourceURI      = kingpin.Flag("datasource.uri", "Data source URI, in host:port/dbname form.").Default("").String()
+	datasourceURIFile  = kingpin.Flag("datasource.uri-file", "Path to a file containing the data source URI. Takes precedence over datasource.uri.").Default("").String()
+	datasourceUserFile = kingpin.Flag("datasource.user-file", "Path to a file containing the data source user name.").Default("").String()
+	datasourcePassFile = kingpin.Flag("datasource.pass-file", "Path to a file containing the data source password.").Default("").String()
 
 	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
 	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
@@ -278,7 +282,14 @@ func main() {
 		logger.Warn("Error loading config", "err", err)
 	}
 
-	dsns, err := exporter.GetDataSources()
+	warnDeprecatedDataSourceEnvVars()
+
+	dsns, err := getDataSources(dataSourceOpts{
+		URI:      *datasourceURI,
+		URIFile:  *datasourceURIFile,
+		UserFile: *datasourceUserFile,
+		PassFile: *datasourcePassFile,
+	})
 	if err != nil {
 		logger.Error("Failed reading data sources", "err", err.Error())
 		os.Exit(1)
