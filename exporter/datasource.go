@@ -22,8 +22,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/prometheus-community/postgres_exporter/config"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/shatteredsilicon/postgres_exporter/config"
 )
 
 func (e *Exporter) discoverDatabaseDSNs(ctx context.Context) []string {

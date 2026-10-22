@@ -27,8 +27,8 @@ import (
 	"time"
 
 	"github.com/blang/semver/v4"
-	"github.com/prometheus-community/postgres_exporter/config"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/shatteredsilicon/postgres_exporter/config"
 )
 
 // Metric name parts.

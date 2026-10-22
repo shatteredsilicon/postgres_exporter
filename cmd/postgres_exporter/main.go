@@ -14,7 +14,7 @@
 package main
 
 import (
-	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -34,14 +34,11 @@ import (
 	versioncollector "github.com/prometheus/client_golang/prometheus/collectors/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
-	"github.com/prometheus/common/promslog/flag"
-	"github.com/prometheus/common/version"
+	"github.com/prometheus/exporter-toolkit/bootstrap"
 	"github.com/prometheus/exporter-toolkit/web"
 	"github.com/shatteredsilicon/postgres_exporter/collector"
 	"github.com/shatteredsilicon/postgres_exporter/config"
 	"github.com/shatteredsilicon/postgres_exporter/exporter"
-	"go.yaml.in/yaml/v2"
-	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
 )
 
@@ -58,15 +55,7 @@ var (
 		"Address to listen on for web interface and telemetry.",
 	).Default("").Envar("PG_EXPORTER_WEB_LISTEN_ADDRESS").Strings()
 
-	metricsPath = kingpin.Flag(
-		"web.telemetry-path",
-		"Path under which to expose metrics.",
-	).Default("/metrics").Envar("PG_EXPORTER_WEB_TELEMETRY_PATH").String()
-
 	webAuthFile     = kingpin.Flag("web.auth-file", "Path to YAML file with server_user, server_password keys for HTTP Basic authentication.").String()
-	webConfigFile   = kingpin.Flag("web.config.file", "Path to prometheus web config file (YAML).").Default("/opt/ss/ssm-client/postgres_exporter.yml").String()
-	tlsMinVersion   = kingpin.Flag("web.tls-min-version", "Minimum TLS version that is acceptable.").String()
-	tlsMaxVersion   = kingpin.Flag("web.tls-max-version", "Maximum TLS version that is acceptable.").String()
 	tlsCipherSuites = kingpin.Flag(
 		"web.tls-cipher-suites",
 		"A list of enabled TLS 1.0–1.2 cipher suites. Check full list at https://github.com/golang/go/blob/master/src/crypto/tls/cipher_suites.go",
@@ -186,6 +175,15 @@ func setByUserFlagAction() func(ctx *kingpin.ParseContext) error {
 	}
 }
 
+// webTelemetryPathEnvar is deprecated and will be removed in v0.22.0.
+// Use --web.telemetry-path instead.
+const webTelemetryPathEnvar = "PG_EXPORTER_WEB_TELEMETRY_PATH"
+
+// Bootstrap parses flags and builds the handler before starting the listener.
+// Returning errDumpMaps from the handler factory stops startup before database
+// initialization, so main can dump the maps and exit successfully.
+var errDumpMaps = errors.New("dumpmaps requested")
+
 type collectorFlagSet map[string]*bool
 
 type pgStatStatementsFlags struct {
@@ -244,19 +242,6 @@ func newPGStatStatementsFlags() pgStatStatementsFlags {
 }
 
 func main() {
-	kingpin.Version(version.Print("postgres_exporter"))
-	kingpin.HelpFlag.Short('h')
-
-	promslogConfig := &promslog.Config{}
-	flag.AddFlags(kingpin.CommandLine, promslogConfig)
-	if os.Getenv("DEBUG") == "1" {
-		promslogConfig.Level.Set("debug")
-	}
-	kingpin.Parse()
-
-	logger := promslog.New(promslogConfig)
-	slog.SetDefault(logger)
-
 	err := ini.MapTo(cfg, *configPath)
 	if err != nil {
 		slog.Error(fmt.Sprintf("Load config file %s failed: %s", *configPath, err.Error()))
@@ -267,16 +252,67 @@ func main() {
 	// if it's not set
 	overrideFlags()
 
-	if *onlyDumpMaps {
+	server := &exporterServer{}
+	runner := bootstrap.New(bootstrap.Config{
+		App:            kingpin.CommandLine,
+		Name:           exporterName,
+		Description:    "Prometheus PostgreSQL server Exporter",
+		DefaultAddress: ":9187",
+		LandingConfig: web.LandingConfig{
+			Name: "Postgres Exporter",
+		},
+		MetricsHandlerFactory: server.newMetricsHandler,
+	})
+	// This flag previously belonged to postgres_exporter and read this env var.
+	// Bootstrap registers it without an env binding. Restore that binding until
+	// v0.22.0, preserving explicit CLI flags' precedence.
+	kingpin.CommandLine.GetFlag("web.telemetry-path").Envar(webTelemetryPathEnvar)
+
+	err = runner.Run()
+	server.close()
+	if errors.Is(err, errDumpMaps) {
 		exporter.DumpMaps()
 		return
+	}
+	if err != nil {
+		if runner.Logger != nil {
+			runner.Logger.Error("Error running exporter", "err", err)
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(1)
+	}
+}
+
+type exporterServer struct {
+	runtime    *collector.Runtime
+	stopReload func()
+}
+
+func (s *exporterServer) close() {
+	if s.stopReload != nil {
+		s.stopReload()
+	}
+	if s.runtime != nil {
+		if err := s.runtime.Close(); err != nil {
+			logger.Error("Failed to close runtime", "err", err)
+		}
+	}
+}
+
+// newMetricsHandler wires up the exporter and registers postgres_exporter's
+// endpoints once the toolkit has parsed flags.
+func (s *exporterServer) newMetricsHandler(b *bootstrap.Bootstrap) (http.Handler, error) {
+	logger = b.Logger
+
+	if *onlyDumpMaps {
+		return nil, errDumpMaps
 	}
 
 	registry := prometheus.NewRegistry()
 	authHandler, err := config.NewHandler(registry)
 	if err != nil {
-		logger.Error("Failed to create config handler", "err", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("failed to create config handler: %w", err)
 	}
 
 	if err := authHandler.ReloadAuthConfig(*configFile, logger); err != nil {
@@ -286,6 +322,10 @@ func main() {
 
 	warnDeprecatedDataSourceEnvVars()
 
+	if os.Getenv(webTelemetryPathEnvar) != "" {
+		logger.Warn(webTelemetryPathEnvar + " is DEPRECATED, use --web.telemetry-path instead")
+	}
+
 	dsns, err := getDataSources(dataSourceOpts{
 		URI:      *datasourceURI,
 		URIFile:  *datasourceURIFile,
@@ -293,14 +333,12 @@ func main() {
 		PassFile: *datasourcePassFile,
 	})
 	if err != nil {
-		logger.Error("Failed reading data sources", "err", err.Error())
-		os.Exit(1)
+		return nil, fmt.Errorf("failed reading data sources: %w", err)
 	}
 
 	cfg, err := buildConfig(dsns)
 	if err != nil {
-		logger.Error("Failed building config", "err", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("failed building config: %w", err)
 	}
 	logger.Info("Excluded databases", "databases", fmt.Sprintf("%v", cfg.ExcludeDatabases))
 
@@ -318,152 +356,47 @@ func main() {
 
 	validatedConfig, err := cfg.Validate()
 	if err != nil {
-		logger.Error("Invalid config", "err", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
-	pgRuntime, err := collector.NewRuntime(validatedConfig, logger)
+	runtime, err := collector.NewRuntime(validatedConfig, logger)
 	if err != nil {
-		logger.Error("Failed to create runtime", "err", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("failed to create runtime: %w", err)
 	}
-	defer func() {
-		if err := pgRuntime.Close(); err != nil {
-			logger.Error("Failed to close runtime", "err", err)
-		}
-	}()
+	s.runtime = runtime
 
-	registry.MustRegister(
-		prometheuscollectors.NewGoCollector(),
-		prometheuscollectors.NewProcessCollector(prometheuscollectors.ProcessCollectorOpts{}),
-		versioncollector.NewCollector(exporterName),
-	)
-	for _, collector := range pgRuntime.Collectors() {
+	if !b.DisableExporterMetrics {
+		registry.MustRegister(
+			versioncollector.NewCollector(exporterName),
+			prometheuscollectors.NewGoCollector(),
+			prometheuscollectors.NewProcessCollector(prometheuscollectors.ProcessCollectorOpts{}),
+		)
+	}
+	for _, collector := range runtime.Collectors() {
 		registry.MustRegister(collector)
 	}
 
-	http.Handle(*metricsPath, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	b.Handle("/probe", b.MaxRequestsHandler(handleProbe(logger, authHandler, cfg)))
+	b.Handle("/debug/", http.DefaultServeMux)
 
-	if *metricsPath != "/" && *metricsPath != "" {
-		landingConfig := web.LandingConfig{
-			Name:        "Postgres Exporter",
-			Description: "Prometheus PostgreSQL server Exporter",
-			Version:     version.Info(),
-			Links: []web.LandingLinks{
-				{
-					Address: *metricsPath,
-					Text:    "Metrics",
-				},
-			},
-		}
-		landingPage, err := web.NewLandingPage(landingConfig)
-		if err != nil {
-			logger.Error("error creating landing page", "err", err)
-			os.Exit(1)
-		}
-		http.Handle("/", landingPage)
-	}
+	metricsHandler := promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 
-	http.HandleFunc("/probe", handleProbe(logger, authHandler, cfg))
-	http.HandleFunc("/-/reload", handleReload(authHandler, *configFile))
+	b.HandleFunc("/-/reload", handleReload(authHandler, *configFile))
 
 	reloadSignals := make(chan os.Signal, 1)
+	reloadDone := make(chan struct{})
 	signal.Notify(reloadSignals, syscall.SIGHUP)
-	defer signal.Stop(reloadSignals)
-	go handleReloadSignal(reloadSignals, authHandler, *configFile, logger)
-
-	var authC authConfig
-	if *webAuthFile != "" {
-		authConfigBytes, err := os.ReadFile(*webAuthFile)
-		if err != nil {
-			slog.Error(err.Error())
-			os.Exit(1)
-		}
-		if err := yaml.Unmarshal(authConfigBytes, &authC); err != nil {
-			slog.Error(err.Error())
-			os.Exit(1)
-		}
+	go func() {
+		defer close(reloadDone)
+		handleReloadSignal(reloadSignals, authHandler, *configFile, logger)
+	}()
+	s.stopReload = func() {
+		signal.Stop(reloadSignals)
+		close(reloadSignals)
+		<-reloadDone
 	}
 
-	tlsMinVer := (web.TLSVersion)(tls.VersionTLS12)
-	tlsMaxVer := (web.TLSVersion)(tls.VersionTLS13)
-	if tlsMinVersion != nil && *tlsMinVersion != "" {
-		if err := yaml.Unmarshal([]byte(*tlsMinVersion), &tlsMinVer); err != nil {
-			slog.Error(fmt.Sprintf("Unsupported tls minimum version: %s", *tlsMinVersion))
-			os.Exit(1)
-		}
-	}
-	if tlsMaxVersion != nil && *tlsMaxVersion != "" {
-		if err := yaml.Unmarshal([]byte(*tlsMaxVersion), &tlsMaxVer); err != nil {
-			slog.Error(fmt.Sprintf("Unsupported tls maximum version: %s", *tlsMaxVersion))
-			os.Exit(1)
-		}
-	}
-
-	cipherSuites := []web.Cipher{}
-	if tlsCipherSuites != nil && len(*tlsCipherSuites) != 0 {
-		allCipherSuites := append(tls.CipherSuites(), tls.InsecureCipherSuites()...)
-		for _, tlsCipherSuite := range *tlsCipherSuites {
-			var cipherSuite *tls.CipherSuite
-			for _, v := range allCipherSuites {
-				if v.Name == tlsCipherSuite {
-					cipherSuite = v
-					break
-				}
-			}
-			if cipherSuite == nil {
-				slog.Error(fmt.Sprintf("Unsupported cipher suite: %s", tlsCipherSuite))
-				os.Exit(1)
-			}
-			cipherSuites = append(cipherSuites, web.Cipher(cipherSuite.ID))
-		}
-	}
-
-	prometheusWebConfig := prometheusWebConfig{
-		TLSConfig: prometheusTLSConfig{
-			MinVersion:   &tlsMinVer,
-			MaxVersion:   &tlsMaxVer,
-			CipherSuites: cipherSuites,
-		},
-	}
-	if authC.ServerUser != "" {
-		hashedPsw, err := bcrypt.GenerateFromPassword([]byte(authC.ServerPassword), 0)
-		if err != nil {
-			slog.Error(err.Error())
-			os.Exit(1)
-		}
-		prometheusWebConfig.Users = map[string]string{
-			authC.ServerUser: string(hashedPsw),
-		}
-	}
-	if *sslCertFile != "" || *sslKeyFile != "" {
-		prometheusWebConfig.TLSConfig.TLSCertPath = *sslCertFile
-		prometheusWebConfig.TLSConfig.TLSKeyPath = *sslKeyFile
-	}
-
-	if *webConfigFile == "" {
-		slog.Error("Use web.config.file flag/config to tell the location of prometheus web file")
-		os.Exit(1)
-	}
-	webConfigBytes, err := yaml.Marshal(prometheusWebConfig)
-	if err != nil {
-		slog.Error(err.Error())
-		os.Exit(1)
-	}
-	if err = os.WriteFile(*webConfigFile, webConfigBytes, 0600); err != nil {
-		slog.Error(err.Error())
-		os.Exit(1)
-	}
-
-	srv := &http.Server{}
-	toolkitFlags := &web.FlagConfig{
-		WebSystemdSocket:   systemdSocket,
-		WebListenAddresses: listenAddress,
-		WebConfigFile:      webConfigFile,
-	}
-	if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
-		slog.Error("Error running HTTP server", "err", err)
-	}
+	return metricsHandler, nil
 }
 
 type conf struct {
