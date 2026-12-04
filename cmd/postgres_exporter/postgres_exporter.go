@@ -1041,7 +1041,7 @@ func (e *Exporter) getDB(conn string) (*sql.DB, error) {
 	// Always send a ping and possibly invalidate the connection if it fails
 	if err := e.dbConnection.Ping(); err != nil {
 		cerr := e.dbConnection.Close()
-		slog.Info("Error while closing non-pinging DB connection: " + cerr.Error())
+		slog.Info("Error while closing non-pinging DB connection: ", cerr)
 		e.dbConnection = nil
 		e.psqlUp.Set(0)
 		return nil, err
