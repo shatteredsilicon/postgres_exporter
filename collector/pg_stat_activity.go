@@ -92,6 +92,78 @@ var (
 				ON tmp.state = tmp2.state AND pg_database.datname = tmp2.datname
 			`
 
+	statActivityQueryBefore10 = `
+			SELECT
+				pg_database.datname,
+				tmp.state,
+				tmp2.usename,
+				tmp2.application_name,
+				'' AS backend_type,
+				tmp2.wait_event_type,
+				tmp2.wait_event,
+				COALESCE(count,0) as count,
+				COALESCE(max_tx_duration,0) as max_tx_duration
+			FROM
+				(
+				  VALUES ('active'),
+				  		 ('idle'),
+				  		 ('idle in transaction'),
+				  		 ('idle in transaction (aborted)'),
+				  		 ('fastpath function call'),
+				  		 ('disabled')
+				) AS tmp(state) CROSS JOIN pg_database
+			LEFT JOIN
+			(
+				SELECT
+					datname,
+					state,
+					usename,
+					application_name,
+					wait_event_type,
+					wait_event,
+					count(*) AS count,
+					MAX(EXTRACT(EPOCH FROM now() - xact_start))::float AS max_tx_duration
+				FROM pg_stat_activity
+				WHERE pid <> pg_backend_pid()
+				GROUP BY datname,state,usename,application_name,wait_event_type,wait_event) AS tmp2
+				ON tmp.state = tmp2.state AND pg_database.datname = tmp2.datname
+			`
+
+	statActivityQueryBefore96 = `
+			SELECT
+				pg_database.datname,
+				tmp.state,
+				tmp2.usename,
+				tmp2.application_name,
+				'' AS backend_type,
+				'' AS wait_event_type,
+				'' AS wait_event,
+				COALESCE(count,0) as count,
+				COALESCE(max_tx_duration,0) as max_tx_duration
+			FROM
+				(
+				  VALUES ('active'),
+				  		 ('idle'),
+				  		 ('idle in transaction'),
+				  		 ('idle in transaction (aborted)'),
+				  		 ('fastpath function call'),
+				  		 ('disabled')
+				) AS tmp(state) CROSS JOIN pg_database
+			LEFT JOIN
+			(
+				SELECT
+					datname,
+					state,
+					usename,
+					application_name,
+					count(*) AS count,
+					MAX(EXTRACT(EPOCH FROM now() - xact_start))::float AS max_tx_duration
+				FROM pg_stat_activity
+				WHERE pid <> pg_backend_pid()
+				GROUP BY datname,state,usename,application_name) AS tmp2
+				ON tmp.state = tmp2.state AND pg_database.datname = tmp2.datname
+			`
+
 	statActivityQueryBefore92 = `
 			SELECT
 				datname,
@@ -111,8 +183,13 @@ var (
 
 func (PGStatActivityCollector) Update(ctx context.Context, instance *instance, ch chan<- prometheus.Metric) error {
 	query := statActivityQuery
-	if instance.version.LT(semver.MustParse("9.2.0")) {
+	switch {
+	case instance.version.LT(semver.MustParse("9.2.0")):
 		query = statActivityQueryBefore92
+	case instance.version.LT(semver.MustParse("9.6.0")):
+		query = statActivityQueryBefore96
+	case instance.version.LT(semver.MustParse("10.0.0")):
+		query = statActivityQueryBefore10
 	}
 
 	db := instance.getDB()

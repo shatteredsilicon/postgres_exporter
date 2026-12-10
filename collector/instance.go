@@ -79,10 +79,18 @@ func (i *instance) setup(ctx context.Context) error {
 	}
 
 	// aurora_version() only exists on Amazon Aurora PostgreSQL. to_regproc
-	// returns NULL instead of raising an error when it is missing, so the
-	// check doesn't log errors on regular PostgreSQL servers.
-	if err := i.db.QueryRowContext(ctx, "SELECT current_database(), to_regproc('aurora_version') IS NOT NULL").Scan(&i.database, &i.isAurora); err != nil {
-		return fmt.Errorf("error querying current database: %w", err)
+	// was added in PostgreSQL 9.4 and returns NULL instead of raising an error
+	// when the function is missing, so the check doesn't log errors on regular
+	// PostgreSQL servers.
+	if i.version.GTE(semver.MustParse("9.4.0")) {
+		if err := i.db.QueryRowContext(ctx, "SELECT current_database(), to_regproc('aurora_version') IS NOT NULL").Scan(&i.database, &i.isAurora); err != nil {
+			return fmt.Errorf("error querying current database: %w", err)
+		}
+	} else {
+		if err := i.db.QueryRowContext(ctx, "SELECT current_database()").Scan(&i.database); err != nil {
+			return fmt.Errorf("error querying current database: %w", err)
+		}
+		i.isAurora = false
 	}
 	return nil
 }

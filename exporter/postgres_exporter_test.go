@@ -42,12 +42,12 @@ func (s *FunctionalSuite) SetUpSuite(c *C) {
 func (s *FunctionalSuite) TestSemanticVersionColumnDiscard(c *C) {
 	testMetricMap := map[string]intermediateMetricMap{
 		"test_namespace": {
-			map[string]ColumnMapping{
+			columnMappings: map[string]ColumnMapping{
 				"metric_which_stays":    {COUNTER, "This metric should not be eliminated", nil, nil},
 				"metric_which_discards": {COUNTER, "This metric should be forced to DISCARD", nil, nil},
 			},
-			true,
-			0,
+			master:       true,
+			cacheSeconds: 0,
 		},
 	}
 
@@ -235,6 +235,14 @@ func (s *FunctionalSuite) TestParseFingerprint(c *C) {
 		{
 			url:         "host=example",
 			fingerprint: "example:5432",
+		},
+		{
+			url:         "host=example password='my secret' options='-c statement_timeout=5000'",
+			fingerprint: "example:5432",
+		},
+		{
+			url:         "dbname='postgres' host='/var/run/postgresql/' password='my secret'",
+			fingerprint: "/var/run/postgresql/:5432",
 		},
 		{
 			url: "xyz",

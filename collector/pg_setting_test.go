@@ -68,6 +68,29 @@ func TestPGSettingNormaliseUnit(t *testing.T) {
 			wantValue: 16777216,
 			wantUnit:  "bytes",
 		},
+		{
+			name:      "value with space before unit suffix",
+			setting:   pgSetting{name: "aurora_spaced_value", setting: "16 MB", unit: "MB", vartype: "integer"},
+			wantValue: 16777216,
+			wantUnit:  "bytes",
+		},
+		{
+			name:      "milliseconds suffix without space",
+			setting:   pgSetting{name: "ms_suffix", setting: "16ms", unit: "ms", vartype: "integer"},
+			wantValue: 0.016,
+			wantUnit:  "seconds",
+		},
+		{
+			name:      "single digit with unit suffix",
+			setting:   pgSetting{name: "single_digit_s", setting: "5s", unit: "s", vartype: "integer"},
+			wantValue: 5,
+			wantUnit:  "seconds",
+		},
+		{
+			name:    "bare unit string does not panic",
+			setting: pgSetting{name: "bare_unit", setting: "s", unit: "s", vartype: "integer"},
+			wantErr: `error converting setting "bare_unit" value "" to float: strconv.ParseFloat: parsing "": invalid syntax`,
+		},
 	}
 
 	for _, tt := range tests {

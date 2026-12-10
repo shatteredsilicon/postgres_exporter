@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"log/slog"
 
+	"github.com/blang/semver/v4"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -93,12 +94,52 @@ var (
 		nil,
 	)
 
+	statProgressVacuumMaxDeadTupleBytes = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, progressVacuumSubsystem, "max_dead_tuple_bytes"),
+		"Maximum amount of memory that can be used to store dead tuples before cleanup is performed, in bytes.",
+		[]string{"datname", "relname"},
+		nil,
+	)
+
+	statProgressVacuumDeadTupleBytes = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, progressVacuumSubsystem, "dead_tuple_bytes"),
+		"Amount of memory currently used to store dead tuples, in bytes.",
+		[]string{"datname", "relname"},
+		nil,
+	)
+
+	statProgressVacuumNumDeadItemIDs = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, progressVacuumSubsystem, "num_dead_item_ids"),
+		"Current number of dead item identifiers found so far.",
+		[]string{"datname", "relname"},
+		nil,
+	)
+
 	// Based on the view definition of pg_stat_progress_vacuum, without the conversion
 	// of "phase" to a human-readable string. We prefer the numeric representation.
 	// relname is resolved via ::regclass::text (schema-qualified) when the vacuum is
 	// running in the currently connected database. For cross-database vacuums, pg_class
 	// cannot be used (it is per-database and OIDs can collide), so we fall back to the
 	// raw OID as text to guarantee uniqueness across concurrent vacuums.
+	statProgressVacuumQueryBefore12 = `SELECT
+		d.datname,
+		COALESCE(
+			CASE WHEN d.datname = current_database() THEN s.relid::regclass::text END,
+			s.relid::text
+		) AS relname,
+		s.param1 AS phase,
+		s.param2 AS heap_blks_total,
+		s.param3 AS heap_blks_scanned,
+		s.param4 AS heap_blks_vacuumed,
+		s.param5 AS index_vacuum_count,
+		s.param6 AS max_dead_tuples,
+		s.param7 AS num_dead_tuples
+	FROM
+		pg_stat_get_progress_info('VACUUM'::text)
+		s(pid, datid, relid, param1, param2, param3, param4, param5, param6, param7, param8, param9, param10)
+	LEFT JOIN
+		pg_database d ON s.datid = d.oid`
+
 	statProgressVacuumQuery = `SELECT
 		d.datname,
 		COALESCE(
@@ -117,12 +158,44 @@ var (
 		s(pid, datid, relid, param1, param2, param3, param4, param5, param6, param7, param8, param9, param10, param11, param12, param13, param14, param15, param16, param17, param18, param19, param20)
 	LEFT JOIN
 		pg_database d ON s.datid = d.oid`
+
+	statProgressVacuumQueryPG17 = `SELECT
+		d.datname,
+		COALESCE(
+			CASE WHEN d.datname = current_database() THEN s.relid::regclass::text END,
+			s.relid::text
+		) AS relname,
+		s.param1 AS phase,
+		s.param2 AS heap_blks_total,
+		s.param3 AS heap_blks_scanned,
+		s.param4 AS heap_blks_vacuumed,
+		s.param5 AS index_vacuum_count,
+		s.param6 AS max_dead_tuple_bytes,
+		s.param7 AS dead_tuple_bytes,
+		s.param8 AS num_dead_item_ids
+	FROM
+		pg_stat_get_progress_info('VACUUM'::text)
+		s(pid, datid, relid, param1, param2, param3, param4, param5, param6, param7, param8, param9, param10, param11, param12, param13, param14, param15, param16, param17, param18, param19, param20)
+	LEFT JOIN
+		pg_database d ON s.datid = d.oid`
 )
 
 func (c *PGStatProgressVacuumCollector) Update(ctx context.Context, instance *instance, ch chan<- prometheus.Metric) error {
+	if !instance.version.EQ(semver.Version{}) && instance.version.LT(semver.MustParse("9.6.0")) {
+		return nil
+	}
+
+	isPG17 := instance.version.GTE(semver.MustParse("17.0.0"))
+	query := statProgressVacuumQuery
+	switch {
+	case isPG17:
+		query = statProgressVacuumQueryPG17
+	case !instance.version.EQ(semver.Version{}) && instance.version.LT(semver.MustParse("12.0.0")):
+		query = statProgressVacuumQueryBefore12
+	}
+
 	db := instance.getDB()
-	rows, err := db.QueryContext(ctx,
-		statProgressVacuumQuery)
+	rows, err := db.QueryContext(ctx, query)
 
 	if err != nil {
 		return err
@@ -140,9 +213,10 @@ func (c *PGStatProgressVacuumCollector) Update(ctx context.Context, instance *in
 			indexVacuumCount sql.NullInt64
 			maxDeadTuples    sql.NullInt64
 			numDeadTuples    sql.NullInt64
+			numDeadItemIDs   sql.NullInt64
 		)
 
-		if err := rows.Scan(
+		scanArgs := []any{
 			&datname,
 			&relname,
 			&phase,
@@ -152,7 +226,12 @@ func (c *PGStatProgressVacuumCollector) Update(ctx context.Context, instance *in
 			&indexVacuumCount,
 			&maxDeadTuples,
 			&numDeadTuples,
-		); err != nil {
+		}
+		if isPG17 {
+			scanArgs = append(scanArgs, &numDeadItemIDs)
+		}
+
+		if err := rows.Scan(scanArgs...); err != nil {
 			return err
 		}
 
@@ -211,13 +290,22 @@ func (c *PGStatProgressVacuumCollector) Update(ctx context.Context, instance *in
 		if maxDeadTuples.Valid {
 			maxDead = float64(maxDeadTuples.Int64)
 		}
-		ch <- prometheus.MustNewConstMetric(statProgressVacuumMaxDeadTuples, prometheus.GaugeValue, maxDead, labels...)
-
 		numDead := 0.0
 		if numDeadTuples.Valid {
 			numDead = float64(numDeadTuples.Int64)
 		}
-		ch <- prometheus.MustNewConstMetric(statProgressVacuumNumDeadTuples, prometheus.GaugeValue, numDead, labels...)
+		if isPG17 {
+			ch <- prometheus.MustNewConstMetric(statProgressVacuumMaxDeadTupleBytes, prometheus.GaugeValue, maxDead, labels...)
+			ch <- prometheus.MustNewConstMetric(statProgressVacuumDeadTupleBytes, prometheus.GaugeValue, numDead, labels...)
+			deadItemIDs := 0.0
+			if numDeadItemIDs.Valid {
+				deadItemIDs = float64(numDeadItemIDs.Int64)
+			}
+			ch <- prometheus.MustNewConstMetric(statProgressVacuumNumDeadItemIDs, prometheus.GaugeValue, deadItemIDs, labels...)
+		} else {
+			ch <- prometheus.MustNewConstMetric(statProgressVacuumMaxDeadTuples, prometheus.GaugeValue, maxDead, labels...)
+			ch <- prometheus.MustNewConstMetric(statProgressVacuumNumDeadTuples, prometheus.GaugeValue, numDead, labels...)
+		}
 	}
 
 	return rows.Err()

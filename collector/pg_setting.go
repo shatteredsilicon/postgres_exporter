@@ -39,8 +39,8 @@ func NewPGSettingsCollector(config collectorConfig) (Collector, error) {
 
 var (
 	settingUnits = []string{
-		"ms", "s", "min", "h", "d",
-		"B", "kB", "MB", "GB", "TB",
+		"min", "ms", "s", "h", "d",
+		"kB", "MB", "GB", "TB", "B",
 	}
 
 	// pg_settings docs: https://www.postgresql.org/docs/current/static/view-pg-settings.html
@@ -148,9 +148,8 @@ func (s *pgSetting) metric() (prometheus.Metric, error) {
 // https://github.com/prometheus-community/postgres_exporter/issues/619
 func (s *pgSetting) sanitizeValue() {
 	for _, unit := range settingUnits {
-		if strings.HasSuffix(s.setting, unit) {
-			endPos := len(s.setting) - len(unit) - 1
-			s.setting = s.setting[:endPos]
+		if trimmed, ok := strings.CutSuffix(s.setting, unit); ok {
+			s.setting = strings.TrimSpace(trimmed)
 			return
 		}
 	}

@@ -14,14 +14,13 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,23 +38,22 @@ import (
 	"github.com/shatteredsilicon/postgres_exporter/collector"
 	"github.com/shatteredsilicon/postgres_exporter/config"
 	"github.com/shatteredsilicon/postgres_exporter/exporter"
+	"go.yaml.in/yaml/v2"
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
 )
 
 var (
-	configFile = kingpin.Flag("config.file", "Postgres exporter configuration file.").Default("postgres_exporter.yml").String()
+	configFile = kingpin.Flag("config.file", "Postgres exporter configuration file.").Default("").String()
 
-	configPath = kingpin.Flag(
+	confPath = kingpin.Flag(
 		"config",
 		"Path of config file",
 	).Default("/opt/ss/ssm-client/postgres_exporter.conf").String()
 
-	listenAddress = kingpin.Flag(
-		"web.listen-address",
-		"Address to listen on for web interface and telemetry.",
-	).Default("").Envar("PG_EXPORTER_WEB_LISTEN_ADDRESS").Strings()
-
 	webAuthFile     = kingpin.Flag("web.auth-file", "Path to YAML file with server_user, server_password keys for HTTP Basic authentication.").String()
+	tlsMinVersion   = kingpin.Flag("web.tls-min-version", "Minimum TLS version that is acceptable.").String()
+	tlsMaxVersion   = kingpin.Flag("web.tls-max-version", "Maximum TLS version that is acceptable.").String()
 	tlsCipherSuites = kingpin.Flag(
 		"web.tls-cipher-suites",
 		"A list of enabled TLS 1.0–1.2 cipher suites. Check full list at https://github.com/golang/go/blob/master/src/crypto/tls/cipher_suites.go",
@@ -68,10 +66,6 @@ var (
 		"web.ssl-key-file",
 		"Path to SSL key file.",
 	).String()
-	systemdSocket = kingpin.Flag(
-		"web.systemd-socket",
-		"Use systemd socket activation listeners instead of port listeners (Linux only).",
-	).Bool()
 
 	disableDefaultMetrics = kingpin.Flag(
 		"disable-default-metrics",
@@ -124,15 +118,17 @@ var (
 		"collector.long_running_transactions.threshold",
 		"Minimum transaction duration to consider long running.",
 	).Default(config.DefaultLongRunningTransactionsThreshold.String()).Duration()
+
+	datasource         = kingpin.Flag("dsn", "Data source, in postgresql://[user:pass@]host:port/dbname form").Default("").String()
 	datasourceURI      = kingpin.Flag("datasource.uri", "Data source URI, in host:port/dbname form.").Default("").String()
 	datasourceURIFile  = kingpin.Flag("datasource.uri-file", "Path to a file containing the data source URI. Takes precedence over datasource.uri.").Default("").String()
 	datasourceUserFile = kingpin.Flag("datasource.user-file", "Path to a file containing the data source user name.").Default("").String()
 	datasourcePassFile = kingpin.Flag("datasource.pass-file", "Path to a file containing the data source password.").Default("").String()
 
-	_ = kingpin.Flag("c", "").Hidden().Short('c').Action(convertFlagAction('c')).Strings()
-	_ = kingpin.Flag("w", "").Hidden().Short('w').Action(convertFlagAction('w')).Strings()
-	_ = kingpin.Flag("e", "").Hidden().Short('e').Action(convertFlagAction('e')).Strings()
-	_ = kingpin.Flag("t", "").Hidden().Short('t').Action(convertFlagAction('t')).Strings()
+	_ = kingpin.Flag("c", "").Hidden().Short('c').PreAction(convertFlagAction('c')).Strings()
+	_ = kingpin.Flag("w", "").Hidden().Short('w').PreAction(convertFlagAction('w')).Strings()
+	_ = kingpin.Flag("e", "").Hidden().Short('e').PreAction(convertFlagAction('e')).Strings()
+	_ = kingpin.Flag("t", "").Hidden().Short('t').PreAction(convertFlagAction('t')).Strings()
 
 	logger              = promslog.NewNopLogger()
 	collectorFlags      = newCollectorFlags()
@@ -142,7 +138,6 @@ var (
 // The name of the exporter.
 const exporterName = "postgres_exporter"
 
-var cfg = new(conf)
 var setByUserMap = make(map[string]bool)
 
 func init() {
@@ -242,22 +237,12 @@ func newPGStatStatementsFlags() pgStatStatementsFlags {
 }
 
 func main() {
-	err := ini.MapTo(cfg, *configPath)
-	if err != nil {
-		slog.Error(fmt.Sprintf("Load config file %s failed: %s", *configPath, err.Error()))
-		os.Exit(1)
-	}
-
-	// override flag value with config value
-	// if it's not set
-	overrideFlags()
-
 	server := &exporterServer{}
 	runner := bootstrap.New(bootstrap.Config{
 		App:            kingpin.CommandLine,
 		Name:           exporterName,
 		Description:    "Prometheus PostgreSQL server Exporter",
-		DefaultAddress: ":9187",
+		DefaultAddress: "",
 		LandingConfig: web.LandingConfig{
 			Name: "Postgres Exporter",
 		},
@@ -267,9 +252,26 @@ func main() {
 	// Bootstrap registers it without an env binding. Restore that binding until
 	// v0.22.0, preserving explicit CLI flags' precedence.
 	kingpin.CommandLine.GetFlag("web.telemetry-path").Envar(webTelemetryPathEnvar)
+	// Add default value for the web.config.file flag
+	kingpin.CommandLine.GetFlag("web.config.file").Default("/opt/ss/ssm-client/postgres_exporter.yml")
 	server.envVarFlags = trackDeprecatedEnvVarFlags(kingpin.CommandLine)
 
-	err = runner.Run()
+	kingpin.CommandLine.Action(func(pc *kingpin.ParseContext) error {
+		iniFile, err := ini.Load(*confPath)
+		if err != nil {
+			return fmt.Errorf("failed to load config file %s: %w", *confPath, err)
+		}
+
+		// override flag value with config value
+		// if it's not set
+		if err := overrideFlags(iniFile); err != nil {
+			return fmt.Errorf("failed to override flags: %w", err)
+		}
+
+		return nil
+	})
+
+	err := runner.Run()
 	server.close()
 	if errors.Is(err, errDumpMaps) {
 		exporter.DumpMaps()
@@ -336,6 +338,89 @@ func (s *exporterServer) newMetricsHandler(b *bootstrap.Bootstrap) (http.Handler
 		return nil, errDumpMaps
 	}
 
+	hasSSMWebFlags := *webAuthFile != "" || *sslCertFile != "" || *sslKeyFile != "" ||
+		(tlsMinVersion != nil && *tlsMinVersion != "") ||
+		(tlsMaxVersion != nil && *tlsMaxVersion != "") ||
+		(tlsCipherSuites != nil && len(*tlsCipherSuites) > 0)
+
+	if hasSSMWebFlags || !setByUserMap["web.config.file"] {
+		var authC authConfig
+		if *webAuthFile != "" {
+			authConfigBytes, err := os.ReadFile(*webAuthFile)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read web.auth-file %s: %w", *webAuthFile, err)
+			}
+			if err := yaml.Unmarshal(authConfigBytes, &authC); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal web.auth-file: %w", err)
+			}
+		}
+
+		tlsMinVer := (web.TLSVersion)(tls.VersionTLS12)
+		tlsMaxVer := (web.TLSVersion)(tls.VersionTLS13)
+		if tlsMinVersion != nil && *tlsMinVersion != "" {
+			if err := yaml.Unmarshal([]byte(*tlsMinVersion), &tlsMinVer); err != nil {
+				return nil, fmt.Errorf("unsupported tls minimum version %s", *tlsMinVersion)
+			}
+		}
+		if tlsMaxVersion != nil && *tlsMaxVersion != "" {
+			if err := yaml.Unmarshal([]byte(*tlsMaxVersion), &tlsMaxVer); err != nil {
+				return nil, fmt.Errorf("unsupported tls maximum version %s", *tlsMaxVersion)
+			}
+		}
+
+		cipherSuites := []web.Cipher{}
+		if tlsCipherSuites != nil && len(*tlsCipherSuites) != 0 {
+			allCipherSuites := tls.CipherSuites()
+			for _, tlsCipherSuite := range *tlsCipherSuites {
+				var cipherSuite *tls.CipherSuite
+				for _, v := range allCipherSuites {
+					if v.Name == tlsCipherSuite {
+						cipherSuite = v
+						break
+					}
+				}
+				if cipherSuite == nil {
+					return nil, fmt.Errorf("unsupported cipher suite %s", tlsCipherSuite)
+				}
+				cipherSuites = append(cipherSuites, web.Cipher(cipherSuite.ID))
+			}
+		}
+
+		prometheusWebConfig := prometheusWebConfig{
+			TLSConfig: prometheusTLSConfig{
+				MinVersion:   &tlsMinVer,
+				MaxVersion:   &tlsMaxVer,
+				CipherSuites: cipherSuites,
+			},
+		}
+
+		if authC.ServerUser != "" {
+			hashedPsw, err := bcrypt.GenerateFromPassword([]byte(authC.ServerPassword), 0)
+			if err != nil {
+				return nil, fmt.Errorf("failed to generate hashed password for the exporter web config file: %w", err)
+			}
+			prometheusWebConfig.Users = map[string]string{
+				authC.ServerUser: string(hashedPsw),
+			}
+		}
+
+		if *sslCertFile != "" || *sslKeyFile != "" {
+			prometheusWebConfig.TLSConfig.TLSCertPath = *sslCertFile
+			prometheusWebConfig.TLSConfig.TLSKeyPath = *sslKeyFile
+		}
+
+		if *b.FlagConfig.WebConfigFile == "" {
+			return nil, fmt.Errorf("use web.config.file flag/config to tell the location of exporter web config file")
+		}
+		webConfigBytes, err := yaml.Marshal(prometheusWebConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal prometheus web config: %w", err)
+		}
+		if err = os.WriteFile(*b.FlagConfig.WebConfigFile, webConfigBytes, 0600); err != nil {
+			return nil, fmt.Errorf("failed to write web.config.file %s: %w", *b.FlagConfig.WebConfigFile, err)
+		}
+	}
+
 	registry := prometheus.NewRegistry()
 	authHandler, err := config.NewHandler(registry)
 	if err != nil {
@@ -352,6 +437,7 @@ func (s *exporterServer) newMetricsHandler(b *bootstrap.Bootstrap) (http.Handler
 	warnDeprecatedEnvVars(s.envVarFlags)
 
 	dsns, err := getDataSources(dataSourceOpts{
+		DSN:      *datasource,
 		URI:      *datasourceURI,
 		URIFile:  *datasourceURIFile,
 		UserFile: *datasourceUserFile,
@@ -421,113 +507,53 @@ func (s *exporterServer) newMetricsHandler(b *bootstrap.Bootstrap) (http.Handler
 		<-reloadDone
 	}
 
+	addrs := make([]string, 0, len(*b.FlagConfig.WebListenAddresses))
+	for _, addr := range *b.FlagConfig.WebListenAddresses {
+		if addr != "" {
+			addrs = append(addrs, addr)
+		}
+	}
+	if len(addrs) == 0 && (b.FlagConfig.WebSystemdSocket == nil || !*b.FlagConfig.WebSystemdSocket) {
+		addrs = []string{":9187"}
+	}
+	*b.FlagConfig.WebListenAddresses = addrs
+
 	return metricsHandler, nil
 }
 
-type conf struct {
-	DSN                   string       `ini:"dsn"`
-	DisableDefaultMetrics bool         `ini:"disable-default-metrics"`
-	Dumpmaps              bool         `ini:"dumpmaps"`
-	Web                   webConfig    `ini:"web"`
-	Extend                extendConfig `ini:"extend"`
-}
-
-type webConfig struct {
-	ListenAddress string  `ini:"listen-address"`
-	MetricsPath   string  `ini:"telemetry-path"`
-	SSLCertFile   string  `ini:"ssl-cert-file"`
-	SSLKeyFile    string  `ini:"ssl-key-file"`
-	AuthFile      *string `ini:"auth-file"`
-}
-
-type extendConfig struct {
-	QueryPath string `ini:"query-path"`
-}
-
-func configVisit(visitFn func(string, string, reflect.Value)) {
-	type item struct {
-		value   reflect.Value
-		section string
-	}
-
-	items := []item{
-		{
-			value:   reflect.ValueOf(cfg).Elem(),
-			section: "",
-		},
-	}
-	for i := 0; i < len(items); i++ {
-		for j := 0; j < items[i].value.Type().NumField(); j++ {
-			fieldValue := items[i].value.Field(j)
-			fieldType := items[i].value.Type().Field(j)
-			section := items[i].section
-			key := strings.SplitN(fieldType.Tag.Get("ini"), ",", 2)[0]
-
-			if fieldValue.Kind() == reflect.Struct {
-				if fieldValue.CanAddr() {
-					if section == "" {
-						section = key
-					} else if section != key {
-						section = fmt.Sprintf("%s.%s", section, key)
-					}
-
-					items = append(items, item{
-						value:   fieldValue.Addr().Elem(),
-						section: section,
-					})
-				}
-				continue
-			} else if fieldValue.Kind() == reflect.Ptr && fieldValue.Type().Elem().Kind() == reflect.String && fieldValue.IsNil() {
-				continue
+func configVisit(iniFile *ini.File, visitFn func(string, string, string) error) error {
+	for _, iniSection := range iniFile.Sections() {
+		for _, iniKey := range iniSection.Keys() {
+			if err := visitFn(iniSection.Name(), iniKey.Name(), iniKey.String()); err != nil {
+				return err
 			}
-
-			visitFn(section, key, fieldValue)
 		}
 	}
+	return nil
 }
 
-func overrideFlags() {
-	configVisit(func(section, key string, fieldValue reflect.Value) {
+func overrideFlags(iniFile *ini.File) error {
+	return configVisit(iniFile, func(section, key string, value string) error {
 		flagKey := fmt.Sprintf("%s.%s", section, key)
-		if section == "" {
+		if section == "" || section == ini.DefaultSection {
 			flagKey = key
 		}
 
 		setByUser := setByUserMap[flagKey]
 		kingpinF := kingpin.CommandLine.GetFlag(flagKey)
 		if setByUser || kingpinF == nil {
-			return
+			return nil
 		}
 
-		var values []reflect.Value
-		if fieldValue.Kind() == reflect.Slice {
-			for i := 0; i < fieldValue.Len(); i++ {
-				values = append(values, fieldValue.Index(i))
-			}
-		} else {
-			values = []reflect.Value{fieldValue}
+		if kingpinF.Model().Envar != "" && os.Getenv(kingpinF.Model().Envar) != "" {
+			return nil
 		}
 
-		for i := range values {
-			switch values[i].Kind() {
-			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Float32, reflect.Int64:
-				kingpinF.Model().Value.Set(strconv.FormatInt(values[i].Int(), 10))
-			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-				kingpinF.Model().Value.Set(strconv.FormatUint(values[i].Uint(), 10))
-			case reflect.Bool:
-				kingpinF.Model().Value.Set(strconv.FormatBool(values[i].Bool()))
-			case reflect.Ptr:
-				if !values[i].IsNil() {
-					if values[i].Elem().Kind() == reflect.Bool {
-						kingpinF.Model().Value.Set(strconv.FormatBool(values[i].Elem().Bool()))
-					} else {
-						kingpinF.Model().Value.Set(values[i].Elem().String())
-					}
-				}
-			default:
-				kingpinF.Model().Value.Set(values[i].String())
-			}
+		if value == "" {
+			return nil
 		}
+
+		return kingpinF.Model().Value.Set(value)
 	})
 }
 

@@ -42,8 +42,6 @@ const (
 	staticLabelName = "static"
 	// Metric label used for server identification.
 	serverLabelName = "server"
-
-	webAuthFileFlagName = "web.auth-file"
 )
 
 // ColumnUsage should be one of several enum values which describe how a
@@ -129,14 +127,17 @@ type intermediateMetricMap struct {
 	columnMappings map[string]ColumnMapping
 	master         bool
 	cacheSeconds   uint64
+	runOnServer    string
 }
 
 // MetricMapNamespace groups metric maps under a shared set of labels.
 type MetricMapNamespace struct {
-	labels         []string             // Label names for this namespace
-	columnMappings map[string]MetricMap // Column mappings in this namespace
-	master         bool                 // Call query only for master database
-	cacheSeconds   uint64               // Number of seconds this metric namespace can be cached. 0 disables.
+	labels          []string             // Label names for this namespace
+	columnMappings  map[string]MetricMap // Column mappings in this namespace
+	master          bool                 // Call query only for master database
+	cacheSeconds    uint64               // Number of seconds this metric namespace can be cached. 0 disables.
+	runOnServer     string               // Semantic version range on which this namespace query should run
+	metricNamespace string               // Prefix-adjusted namespace used for Prometheus metric names
 }
 
 // MetricMap stores the prometheus metric description which a given column will
@@ -173,7 +174,7 @@ func DumpMaps() {
 
 var builtinMetricMaps = map[string]intermediateMetricMap{
 	"pg_stat_database_conflicts": {
-		map[string]ColumnMapping{
+		columnMappings: map[string]ColumnMapping{
 			"datid":            {LABEL, "OID of a database", nil, nil},
 			"datname":          {LABEL, "Name of this database", nil, nil},
 			"confl_tablespace": {COUNTER, "Number of queries in this database that have been canceled due to dropped tablespaces", nil, nil},
@@ -182,8 +183,8 @@ var builtinMetricMaps = map[string]intermediateMetricMap{
 			"confl_bufferpin":  {COUNTER, "Number of queries in this database that have been canceled due to pinned buffers", nil, nil},
 			"confl_deadlock":   {COUNTER, "Number of queries in this database that have been canceled due to deadlocks", nil, nil},
 		},
-		true,
-		0,
+		master:       true,
+		cacheSeconds: 0,
 	},
 }
 
@@ -194,7 +195,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 	for namespace, intermediateMappings := range metricMaps {
 		thisMap := make(map[string]MetricMap)
 
-		namespace = strings.Replace(namespace, "pg", metricPrefix, 1)
+		metricNamespace := strings.Replace(namespace, "pg", metricPrefix, 1)
 
 		// Get the constant labels
 		var variableLabels []string
@@ -235,7 +236,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 			case COUNTER:
 				thisMap[columnName] = MetricMap{
 					vtype: prometheus.CounterValue,
-					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", namespace, columnName), columnMapping.description, variableLabels, serverLabels),
+					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", metricNamespace, columnName), columnMapping.description, variableLabels, serverLabels),
 					conversion: func(in interface{}) (float64, bool) {
 						return dbToFloat64(in, logger)
 					},
@@ -243,7 +244,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 			case GAUGE:
 				thisMap[columnName] = MetricMap{
 					vtype: prometheus.GaugeValue,
-					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", namespace, columnName), columnMapping.description, variableLabels, serverLabels),
+					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", metricNamespace, columnName), columnMapping.description, variableLabels, serverLabels),
 					conversion: func(in interface{}) (float64, bool) {
 						return dbToFloat64(in, logger)
 					},
@@ -252,7 +253,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 				thisMap[columnName] = MetricMap{
 					histogram: true,
 					vtype:     prometheus.UntypedValue,
-					desc:      prometheus.NewDesc(fmt.Sprintf("%s_%s", namespace, columnName), columnMapping.description, variableLabels, serverLabels),
+					desc:      prometheus.NewDesc(fmt.Sprintf("%s_%s", metricNamespace, columnName), columnMapping.description, variableLabels, serverLabels),
 					conversion: func(in interface{}) (float64, bool) {
 						return dbToFloat64(in, logger)
 					},
@@ -272,7 +273,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 			case MAPPEDMETRIC:
 				thisMap[columnName] = MetricMap{
 					vtype: prometheus.GaugeValue,
-					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", namespace, columnName), columnMapping.description, variableLabels, serverLabels),
+					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s", metricNamespace, columnName), columnMapping.description, variableLabels, serverLabels),
 					conversion: func(in interface{}) (float64, bool) {
 						text, ok := in.(string)
 						if !ok {
@@ -289,7 +290,7 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 			case DURATION:
 				thisMap[columnName] = MetricMap{
 					vtype: prometheus.GaugeValue,
-					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s_milliseconds", namespace, columnName), columnMapping.description, variableLabels, serverLabels),
+					desc:  prometheus.NewDesc(fmt.Sprintf("%s_%s_milliseconds", metricNamespace, columnName), columnMapping.description, variableLabels, serverLabels),
 					conversion: func(in interface{}) (float64, bool) {
 						var durationString string
 						switch t := in.(type) {
@@ -317,7 +318,14 @@ func makeDescMap(pgVersion semver.Version, serverLabels prometheus.Labels, metri
 			}
 		}
 
-		metricMap[namespace] = MetricMapNamespace{variableLabels, thisMap, intermediateMappings.master, intermediateMappings.cacheSeconds}
+		metricMap[namespace] = MetricMapNamespace{
+			labels:          variableLabels,
+			columnMappings:  thisMap,
+			master:          intermediateMappings.master,
+			cacheSeconds:    intermediateMappings.cacheSeconds,
+			runOnServer:     intermediateMappings.runOnServer,
+			metricNamespace: metricNamespace,
+		}
 	}
 
 	return metricMap
@@ -457,6 +465,7 @@ func NewExporter(dsn []string, logger *slog.Logger, opts ...ExporterOpt) *Export
 		dsn:               dsn,
 		builtinMetricMaps: builtinMetricMaps,
 		logger:            logger,
+		metricPrefix:      config.DefaultMetricPrefix,
 		wrapLargeCounters: true,
 		collectionTimeout: time.Minute,
 	}
@@ -562,43 +571,50 @@ func (e *Exporter) checkMapVersions(ctx context.Context, ch chan<- prometheus.Me
 	}
 
 	// Check if semantic version changed and recalculate maps if needed.
-	if semanticVersion.NE(server.lastMapVersion) || server.metricMap == nil {
-		e.logger.Info("Semantic version changed", "server", server, "from", server.lastMapVersion, "to", semanticVersion)
+	server.mappingMtx.RLock()
+	needsUpdate := semanticVersion.NE(server.lastMapVersion) || server.metricMap == nil
+	isMaster := server.master
+	server.mappingMtx.RUnlock()
+
+	if needsUpdate {
 		server.mappingMtx.Lock()
+		if semanticVersion.NE(server.lastMapVersion) || server.metricMap == nil {
+			e.logger.Info("Semantic version changed", "server", server, "from", server.lastMapVersion, "to", semanticVersion)
 
-		// Get Default Metrics only for master database
-		if !e.disableDefaultMetrics && server.master {
-			server.metricMap = makeDescMap(semanticVersion, server.labels, e.builtinMetricMaps, server.logger, e.metricPrefix)
-			server.queryOverrides = make(map[string]string)
-		} else {
-			server.metricMap = make(map[string]MetricMapNamespace)
-			server.queryOverrides = make(map[string]string)
-		}
-
-		server.lastMapVersion = semanticVersion
-
-		if e.userQueriesPath != "" {
-			// Clear the metric while a reload is happening
-			e.userQueriesError.Reset()
-
-			// Calculate the hashsum of the useQueries
-			userQueriesData, err := os.ReadFile(e.userQueriesPath)
-			if err != nil {
-				e.logger.Error("Failed to reload user queries", "path", e.userQueriesPath, "err", err)
-				e.userQueriesError.WithLabelValues(e.userQueriesPath, "").Set(1)
+			// Get Default Metrics only for master database
+			if !e.disableDefaultMetrics && server.master {
+				server.metricMap = makeDescMap(semanticVersion, server.labels, e.builtinMetricMaps, server.logger, e.metricPrefix)
+				server.queryOverrides = make(map[string]string)
 			} else {
-				hashsumStr := fmt.Sprintf("%x", sha256.Sum256(userQueriesData))
+				server.metricMap = make(map[string]MetricMapNamespace)
+				server.queryOverrides = make(map[string]string)
+			}
 
-				if err := addQueries(userQueriesData, semanticVersion, server, e.metricPrefix); err != nil {
+			server.lastMapVersion = semanticVersion
+
+			if e.userQueriesPath != "" {
+				// Clear the metric while a reload is happening
+				e.userQueriesError.Reset()
+
+				// Calculate the hashsum of the useQueries
+				userQueriesData, err := os.ReadFile(e.userQueriesPath)
+				if err != nil {
 					e.logger.Error("Failed to reload user queries", "path", e.userQueriesPath, "err", err)
-					e.userQueriesError.WithLabelValues(e.userQueriesPath, hashsumStr).Set(1)
+					e.userQueriesError.WithLabelValues(e.userQueriesPath, "").Set(1)
 				} else {
-					// Mark user queries as successfully loaded
-					e.userQueriesError.WithLabelValues(e.userQueriesPath, hashsumStr).Set(0)
+					hashsumStr := fmt.Sprintf("%x", sha256.Sum256(userQueriesData))
+
+					if err := addQueries(userQueriesData, semanticVersion, server, e.metricPrefix); err != nil {
+						e.logger.Error("Failed to reload user queries", "path", e.userQueriesPath, "err", err)
+						e.userQueriesError.WithLabelValues(e.userQueriesPath, hashsumStr).Set(1)
+					} else {
+						// Mark user queries as successfully loaded
+						e.userQueriesError.WithLabelValues(e.userQueriesPath, hashsumStr).Set(0)
+					}
 				}
 			}
 		}
-
+		isMaster = server.master
 		server.mappingMtx.Unlock()
 	}
 
@@ -606,7 +622,7 @@ func (e *Exporter) checkMapVersions(ctx context.Context, ch chan<- prometheus.Me
 	versionDesc := prometheus.NewDesc(fmt.Sprintf("%s_%s", namespace, staticLabelName),
 		"Version string as reported by postgres", []string{"version", "short_version"}, server.labels)
 
-	if !e.disableDefaultMetrics && server.master {
+	if !e.disableDefaultMetrics && isMaster {
 		ch <- prometheus.MustNewConstMetric(versionDesc,
 			prometheus.UntypedValue, 1, versionString, semanticVersion.String())
 	}
@@ -621,11 +637,11 @@ func (e *Exporter) scrape(ctx context.Context, ch chan<- prometheus.Metric) {
 	e.totalScrapes.Inc()
 
 	dsns := e.dsn
+	var errorsCount int
 	if e.autoDiscoverDatabases {
-		dsns = e.discoverDatabaseDSNs(ctx)
+		dsns, errorsCount = e.discoverDatabaseDSNs(ctx)
 	}
 
-	var errorsCount int
 	var connectionErrorsCount int
 
 	for _, dsn := range dsns {

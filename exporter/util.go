@@ -197,33 +197,11 @@ func parseFingerprint(dsn string) (string, error) {
 		return host + ":" + port, nil
 	}
 
-	pairs := strings.Split(dsn, " ")
-	kv := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
-		splitted := strings.SplitN(pair, "=", 2)
-		if len(splitted) != 2 {
-			return "", fmt.Errorf("malformed dsn")
-		}
-		key := strings.Trim(splitted[0], "'\"")
-		value := strings.Trim(splitted[1], "'\"")
-		kv[key] = value
+	d, err := config.ParseKeyValueDSN(dsn)
+	if err != nil {
+		return "", fmt.Errorf("malformed dsn")
 	}
-
-	var fingerprint string
-
-	if host, ok := kv["host"]; ok {
-		fingerprint += host
-	} else {
-		fingerprint += "localhost"
-	}
-
-	if port, ok := kv["port"]; ok {
-		fingerprint += ":" + port
-	} else {
-		fingerprint += ":5432"
-	}
-
-	return fingerprint, nil
+	return d.HostPort(), nil
 }
 
 // loggableDSN returns a redacted representation of dsn that is safe to log. Passwords are

@@ -46,7 +46,7 @@ case "$1" in
 
             prepare_log_file
 
-            su -s /bin/sh -c "setsid $cmd >> $log_file 2>&1 & echo \$!" ssm > "$pid_file"
+            su -s /bin/sh -c "setsid $cmd >> $log_file 2>&1 & echo \$!" "$user" > "$pid_file"
             if ! is_running; then
                 echo "Unable to start, see $log_file"
                 exit 1

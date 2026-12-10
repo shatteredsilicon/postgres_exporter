@@ -15,6 +15,7 @@ package collector
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 
 	"github.com/blang/semver/v4"
@@ -69,17 +70,19 @@ func (c PGXlogLocationCollector) Update(ctx context.Context, instance *instance,
 	defer rows.Close()
 
 	for rows.Next() {
-		var bytes float64
+		var bytes sql.NullFloat64
 
 		if err := rows.Scan(&bytes); err != nil {
 			return err
 		}
 
-		ch <- prometheus.MustNewConstMetric(
-			xlogLocationBytes,
-			prometheus.GaugeValue,
-			bytes,
-		)
+		if bytes.Valid {
+			ch <- prometheus.MustNewConstMetric(
+				xlogLocationBytes,
+				prometheus.GaugeValue,
+				bytes.Float64,
+			)
+		}
 	}
 
 	return rows.Err()

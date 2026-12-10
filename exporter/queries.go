@@ -58,20 +58,21 @@ func parseUserQueries(content []byte, logger *slog.Logger) (map[string]intermedi
 				columnMappings: newMetricMap,
 				master:         specs.Master,
 				cacheSeconds:   specs.CacheSeconds,
+				runOnServer:    specs.RunOnServer,
 			}
 			metricMaps[metric] = metricMap
 		}
 		for _, metric := range specs.Metrics {
 			for name, mappingOption := range metric {
 				var columnMapping ColumnMapping
-				tmpUsage, _ := stringToColumnUsage(mappingOption.Usage)
+				tmpUsage, err := stringToColumnUsage(mappingOption.Usage)
+				if err != nil {
+					return nil, nil, err
+				}
 				columnMapping.usage = tmpUsage
 				columnMapping.description = mappingOption.Description
-
-				// TODO: we should support cu
-				columnMapping.mapping = nil
-				// Should we support this for users?
-				columnMapping.supportedVersions = nil
+				columnMapping.mapping = mappingOption.Mapping
+				columnMapping.supportedVersions = mappingOption.SupportedVersions
 
 				metricMap.columnMappings[name] = columnMapping
 			}

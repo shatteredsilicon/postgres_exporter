@@ -1,8 +1,5 @@
-[![Build Status](https://circleci.com/gh/prometheus-community/postgres_exporter.svg?style=svg)](https://circleci.com/gh/prometheus-community/postgres_exporter)
-[![Coverage Status](https://coveralls.io/repos/github/prometheus-community/postgres_exporter/badge.svg?branch=master)](https://coveralls.io/github/prometheus-community/postgres_exporter?branch=master)
-[![Go Report Card](https://goreportcard.com/badge/github.com/prometheus-community/postgres_exporter)](https://goreportcard.com/report/github.com/prometheus-community/postgres_exporter)
-[![Docker Pulls](https://img.shields.io/docker/pulls/prometheuscommunity/postgres-exporter.svg)](https://hub.docker.com/r/prometheuscommunity/postgres-exporter/tags)
-
+[![Coverage Status](https://coveralls.io/repos/github/shatteredsilicon/postgres_exporter/badge.svg?branch=ssm-1.x)](https://coveralls.io/github/shatteredsilicon/postgres_exporter?branch=ssm-1.x)
+[![Go Report Card](https://goreportcard.com/badge/github.com/shatteredsilicon/postgres_exporter)](https://goreportcard.com/report/github.com/shatteredsilicon/postgres_exporter)
 # PostgreSQL Server Exporter
 
 Prometheus exporter for PostgreSQL server metrics.
@@ -10,27 +7,6 @@ Prometheus exporter for PostgreSQL server metrics.
 CI Tested PostgreSQL versions: `13`, `14`, `15`, `16`, `17`, `18`.
 
 See the [docs/](docs/README.md) directory for user-focused documentation: getting started, Docker images, configuration, database permissions, connecting, and secrets.
-
-## Quick Start
-This package is available for Docker:
-```
-# Start an example database
-docker run --net=host -it --rm -e POSTGRES_PASSWORD=password postgres
-# Connect to it
-docker run \
-  --net=host \
-  -e DATA_SOURCE_USER=postgres \
-  -e DATA_SOURCE_PASS=password \
-  quay.io/prometheuscommunity/postgres-exporter \
-  --datasource.uri="localhost:5432/postgres?sslmode=disable"
-```
-
-Test with:
-```bash
-curl "http://localhost:9187/metrics"
-```
-
-See [Getting Started](docs/getting-started.md) for the other ways to install it, how to point Prometheus at it, and how to supply the password without putting it in an environment variable.
 
 ## Multi-Target Support
 
@@ -83,18 +59,10 @@ auth_modules:
 
 ## Building and running
 
-    git clone https://github.com/prometheus-community/postgres_exporter.git
+    git clone https://github.com/shatteredsilicon/postgres_exporter.git
     cd postgres_exporter
-    make build
+    go build ./cmd/postgres_exporter
     ./postgres_exporter <flags>
-
-To build the Docker image:
-
-    make promu
-    promu crossbuild -p linux/amd64 -p linux/armv7 -p linux/arm64 -p linux/ppc64le
-    make docker
-
-This will build the docker image as `prometheuscommunity/postgres_exporter:${branch}`.
 
 ### Flags
 

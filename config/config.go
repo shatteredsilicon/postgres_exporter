@@ -388,7 +388,14 @@ func (m AuthModule) ConfigureTarget(target string) (DSN, error) {
 	}
 
 	for k, v := range m.Options {
-		dsn.query.Set(k, v)
+		switch k {
+		case "password":
+			dsn.password = v
+		case "user":
+			dsn.username = v
+		default:
+			dsn.query.Set(k, v)
+		}
 	}
 
 	return dsn, nil

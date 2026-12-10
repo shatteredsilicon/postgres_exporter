@@ -113,15 +113,15 @@ func (s *Server) Close() error {
 	return s.db.Close()
 }
 
-// Ping checks connection availability and possibly invalidates the connection if it fails.
+// Ping checks connection availability.
 func (s *Server) Ping(ctx context.Context) error {
-	if err := s.db.PingContext(ctx); err != nil {
-		if cerr := s.Close(); cerr != nil {
-			s.logger.Error("Error while closing non-pinging DB connection", "server", s, "err", cerr)
-		}
-		return err
-	}
-	return nil
+	return s.db.PingContext(ctx)
+}
+
+func (s *Server) setMaster(master bool) {
+	s.mappingMtx.Lock()
+	s.master = master
+	s.mappingMtx.Unlock()
 }
 
 // String returns server's fingerprint.
@@ -165,43 +165,48 @@ func NewServers(opts ...ServerOpt) *Servers {
 
 // GetServer returns established connection from a collection.
 func (s *Servers) GetServer(ctx context.Context, dsn string) (*Server, error) {
-	s.m.Lock()
-	defer s.m.Unlock()
+	const retries = 1
 	var err error
-	var ok bool
-	errCount := 0 // start at zero because we increment before doing work
-	retries := 1
-	var server *Server
-	for {
-		if errCount++; errCount > retries {
-			return nil, err
-		}
-		server, ok = s.servers[dsn]
+	for attempt := 0; attempt <= retries; attempt++ {
+		s.m.Lock()
+		server, ok := s.servers[dsn]
 		if !ok {
 			server, err = NewServer(dsn, s.opts...)
-			if err != nil {
-				select {
-				case <-time.After(time.Duration(errCount) * time.Second):
-				case <-ctx.Done():
-					return nil, ctx.Err()
+			if err == nil {
+				s.servers[dsn] = server
+			}
+		} else {
+			err = nil
+		}
+		s.m.Unlock()
+
+		if err == nil {
+			if err = server.Ping(ctx); err == nil {
+				return server, nil
+			}
+			// Evict broken connection unless failure was only caller ctx cancellation.
+			if ctx.Err() == nil {
+				s.m.Lock()
+				if s.servers[dsn] == server {
+					delete(s.servers, dsn)
 				}
-				continue
+				s.m.Unlock()
+				_ = server.Close()
 			}
-			s.servers[dsn] = server
 		}
-		if err = server.Ping(ctx); err != nil {
-			server.Close()
-			delete(s.servers, dsn)
-			select {
-			case <-time.After(time.Duration(errCount) * time.Second):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			continue
+
+		if attempt == retries {
+			return nil, err
 		}
-		break
+		timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
 	}
-	return server, nil
+	return nil, err
 }
 
 // Close disconnects from all known servers.

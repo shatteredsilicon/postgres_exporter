@@ -85,7 +85,11 @@ func queryNamespaceMapping(ctx context.Context, server *Server, namespace string
 		// Get the label values for this row.
 		labels := make([]string, len(mapping.labels))
 		for idx, label := range mapping.labels {
-			labels[idx], _ = dbToString(columnData[columnIdx[label]])
+			colIdx, ok := columnIdx[label]
+			if !ok {
+				return []prometheus.Metric{}, []error{}, fmt.Errorf("missing label column %q in namespace %q", label, namespace)
+			}
+			labels[idx], _ = dbToString(columnData[colIdx])
 		}
 
 		// Loop over column names, and match to scan data. Unknown columns
@@ -147,27 +151,43 @@ func queryNamespaceMapping(ctx context.Context, server *Server, namespace string
 						continue
 					}
 
-					metric = prometheus.MustNewConstHistogram(
+					metric, err = prometheus.NewConstHistogram(
 						metricMapping.desc,
 						count, sum, buckets,
 						labels...,
 					)
-				} else {
-					conversion := dbToFloat64
-					if server.wrapLargeCounters && metricMapping.vtype == prometheus.CounterValue {
-						conversion = dbToFloat64Counter
+					if err != nil {
+						nonfatalErrors = append(nonfatalErrors, fmt.Errorf("error creating histogram metric for %s.%s: %w", namespace, columnName, err))
+						continue
 					}
-					value, ok := conversion(columnData[idx], server.logger)
+				} else {
+					var value float64
+					var ok bool
+					if server.wrapLargeCounters && metricMapping.vtype == prometheus.CounterValue {
+						value, ok = dbToFloat64Counter(columnData[idx], server.logger)
+					} else if metricMapping.conversion != nil {
+						value, ok = metricMapping.conversion(columnData[idx])
+					} else {
+						value, ok = dbToFloat64(columnData[idx], server.logger)
+					}
 					if !ok {
 						nonfatalErrors = append(nonfatalErrors, errors.New(fmt.Sprintln("Unexpected error parsing column: ", namespace, columnName, columnData[idx])))
 						continue
 					}
 					// Generate the metric
-					metric = prometheus.MustNewConstMetric(metricMapping.desc, metricMapping.vtype, value, labels...)
+					metric, err = prometheus.NewConstMetric(metricMapping.desc, metricMapping.vtype, value, labels...)
+					if err != nil {
+						nonfatalErrors = append(nonfatalErrors, fmt.Errorf("error creating metric for %s.%s: %w", namespace, columnName, err))
+						continue
+					}
 				}
 			} else {
 				// Unknown metric. Report as untyped if scan to float64 works, else note an error too.
-				metricLabel := fmt.Sprintf("%s_%s", namespace, columnName)
+				metricNs := mapping.metricNamespace
+				if metricNs == "" {
+					metricNs = namespace
+				}
+				metricLabel := fmt.Sprintf("%s_%s", metricNs, columnName)
 				desc := prometheus.NewDesc(metricLabel, fmt.Sprintf("Unknown metric from %s", namespace), mapping.labels, server.labels)
 
 				// Its not an error to fail here, since the values are
@@ -177,7 +197,11 @@ func queryNamespaceMapping(ctx context.Context, server *Server, namespace string
 					nonfatalErrors = append(nonfatalErrors, errors.New(fmt.Sprintln("Unparseable column type - discarding: ", namespace, columnName, err)))
 					continue
 				}
-				metric = prometheus.MustNewConstMetric(desc, prometheus.UntypedValue, value, labels...)
+				metric, err = prometheus.NewConstMetric(desc, prometheus.UntypedValue, value, labels...)
+				if err != nil {
+					nonfatalErrors = append(nonfatalErrors, fmt.Errorf("error creating unknown metric for %s.%s: %w", namespace, columnName, err))
+					continue
+				}
 			}
 			metrics = append(metrics, metric)
 		}
@@ -205,11 +229,19 @@ func queryNamespaceMappings(ctx context.Context, ch chan<- prometheus.Metric, se
 		}
 
 		// check if the query is to be run on specific database server version range or not
-		if len(server.runonserver) > 0 {
-			serVersion, _ := semver.Parse(server.lastMapVersion.String())
-			runServerRange, _ := semver.ParseRange(server.runonserver)
-			if !runServerRange(serVersion) {
-				server.logger.Debug("Query skipped for this database version", "version", server.lastMapVersion.String(), "target_version", server.runonserver)
+		runOnServer := mapping.runOnServer
+		if runOnServer == "" {
+			runOnServer = server.runonserver
+		}
+		if len(runOnServer) > 0 {
+			runServerRange, parseErr := semver.ParseRange(runOnServer)
+			if parseErr != nil {
+				namespaceErrors[namespace] = fmt.Errorf("invalid runonserver range %q: %w", runOnServer, parseErr)
+				server.logger.Error("invalid runonserver range", "namespace", namespace, "range", runOnServer, "err", parseErr)
+				continue
+			}
+			if !runServerRange(server.lastMapVersion) {
+				server.logger.Debug("Query skipped for this database version", "version", server.lastMapVersion.String(), "target_version", runOnServer)
 				continue
 			}
 		}
@@ -254,7 +286,7 @@ func queryNamespaceMappings(ctx context.Context, ch chan<- prometheus.Metric, se
 			ch <- metric
 		}
 
-		if scrapeMetric {
+		if scrapeMetric && err == nil {
 			// Only cache if metric is meaningfully cacheable
 			if mapping.cacheSeconds > 0 {
 				server.cacheMtx.Lock()

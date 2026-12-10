@@ -112,7 +112,7 @@ var (
 		extract(epoch from last_msg_receipt_time) as last_msg_receipt_time,
 		(latest_end_lsn - '0/0') %% (2^52)::bigint as latest_end_lsn,
 		extract(epoch from latest_end_time) as latest_end_time,
-		substring(slot_name from 'repmgr_slot_([0-9]*)') as upstream_node
+		substring(slot_name from 'repmgr_slot_([0-9]+)') as upstream_node
 	FROM pg_catalog.pg_stat_wal_receiver
 	`
 )
@@ -125,14 +125,18 @@ func (c *PGStatWalReceiverCollector) Update(ctx context.Context, instance *insta
 	}
 
 	hasFlushedLSN := hasFlushedLSNRows.Next()
+	if err := hasFlushedLSNRows.Err(); err != nil {
+		hasFlushedLSNRows.Close()
+		return err
+	}
+	hasFlushedLSNRows.Close()
+
 	var query string
 	if hasFlushedLSN {
 		query = fmt.Sprintf(pgStatWalReceiverQueryTemplate, "(flushed_lsn - '0/0') % (2^52)::bigint as flushed_lsn,\n")
 	} else {
 		query = fmt.Sprintf(pgStatWalReceiverQueryTemplate, "")
 	}
-
-	hasFlushedLSNRows.Close()
 
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {

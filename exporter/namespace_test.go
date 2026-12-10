@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/blang/semver/v4"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/promslog"
@@ -240,5 +241,133 @@ func TestQueryNamespaceMappingDiscardsMetricsOnRowError(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unmet database expectations: %v", err)
+	}
+}
+
+func TestQueryNamespaceMappingMissingLabelColumnReturnsError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("creating mock database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	mock.ExpectQuery(`SELECT \* FROM test_namespace;`).WillReturnRows(
+		sqlmock.NewRows([]string{"metric"}).AddRow(42),
+	)
+	server := &Server{db: db, logger: promslog.NewNopLogger()}
+	mapping := MetricMapNamespace{
+		labels: []string{"missing_label"},
+		columnMappings: map[string]MetricMap{
+			"metric": {
+				vtype: prometheus.GaugeValue,
+				desc:  prometheus.NewDesc("test_metric", "Test metric.", []string{"missing_label"}, nil),
+			},
+		},
+	}
+
+	_, _, err = queryNamespaceMapping(context.Background(), server, "test_namespace", mapping)
+	if err == nil {
+		t.Fatal("expected error for missing label column, got nil")
+	}
+}
+
+func TestQueryNamespaceMappingsDoesNotCacheFailedQuery(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("creating mock database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	mock.ExpectQuery("SELECT 1").WillReturnError(errors.New("temporary failure"))
+	server := &Server{
+		db:             db,
+		logger:         promslog.NewNopLogger(),
+		metricCache:    make(map[string]cachedMetrics),
+		queryOverrides: map[string]string{"cached_ns": "SELECT 1"},
+		metricMap: map[string]MetricMapNamespace{
+			"cached_ns": {
+				cacheSeconds: 60,
+			},
+		},
+	}
+
+	ch := make(chan prometheus.Metric, 10)
+	errs := queryNamespaceMappings(context.Background(), ch, server)
+	if len(errs) != 1 {
+		t.Fatalf("expected 1 error, got %d", len(errs))
+	}
+	if _, cached := server.metricCache["cached_ns"]; cached {
+		t.Fatal("failed query should not populate metricCache")
+	}
+}
+
+func TestQueryNamespaceMappingsInvalidRunOnServerDoesNotPanic(t *testing.T) {
+	server := &Server{
+		logger:      promslog.NewNopLogger(),
+		metricCache: make(map[string]cachedMetrics),
+		metricMap: map[string]MetricMapNamespace{
+			"bad_range": {
+				runOnServer: "not-a-semver-range",
+			},
+		},
+	}
+
+	ch := make(chan prometheus.Metric, 10)
+	errs := queryNamespaceMappings(context.Background(), ch, server)
+	if _, ok := errs["bad_range"]; !ok {
+		t.Fatal("expected error for invalid runonserver range")
+	}
+}
+
+func TestQueryNamespaceMappingUsesMappedMetricAndDurationConversions(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("creating mock database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	mock.ExpectQuery(`SELECT \* FROM pg_custom;`).WillReturnRows(
+		sqlmock.NewRows([]string{"status", "elapsed"}).AddRow("ok", "250ms"),
+	)
+	intermediate := map[string]intermediateMetricMap{
+		"pg_custom": {
+			columnMappings: map[string]ColumnMapping{
+				"status":  {usage: MAPPEDMETRIC, description: "status", mapping: map[string]float64{"ok": 1, "bad": 0}},
+				"elapsed": {usage: DURATION, description: "elapsed"},
+			},
+		},
+	}
+	descMap := makeDescMap(semver.MustParse("16.0.0"), prometheus.Labels{}, intermediate, promslog.NewNopLogger(), "custom")
+	mapping, ok := descMap["pg_custom"]
+	if !ok {
+		t.Fatal("expected makeDescMap to preserve original namespace key pg_custom")
+	}
+
+	server := &Server{db: db, logger: promslog.NewNopLogger()}
+	metrics, nonfatal, err := queryNamespaceMapping(context.Background(), server, "pg_custom", mapping)
+	if err != nil {
+		t.Fatalf("queryNamespaceMapping() error = %v", err)
+	}
+	if len(nonfatal) != 0 {
+		t.Fatalf("unexpected nonfatal errors: %v", nonfatal)
+	}
+	if len(metrics) != 2 {
+		t.Fatalf("got %d metrics, want 2", len(metrics))
+	}
+
+	m0 := &dto.Metric{}
+	if err := metrics[0].Write(m0); err != nil {
+		t.Fatal(err)
+	}
+	if got := m0.GetGauge().GetValue(); got != 1 {
+		t.Errorf("mapped status = %v, want 1", got)
+	}
+
+	m1 := &dto.Metric{}
+	if err := metrics[1].Write(m1); err != nil {
+		t.Fatal(err)
+	}
+	if got := m1.GetGauge().GetValue(); got != 250 {
+		t.Errorf("duration ms = %v, want 250", got)
 	}
 }

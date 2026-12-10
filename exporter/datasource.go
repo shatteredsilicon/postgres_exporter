@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -26,44 +25,32 @@ import (
 	"github.com/shatteredsilicon/postgres_exporter/config"
 )
 
-func (e *Exporter) discoverDatabaseDSNs(ctx context.Context) []string {
-	// connstring syntax is complex (and not sure if even regular).
-	// we don't need to parse it, so just superficially validate that it starts
-	// with a valid-ish keyword pair
-	connstringRe := regexp.MustCompile(`^ *[a-zA-Z0-9]+ *= *[^= ]+`)
-
+func (e *Exporter) discoverDatabaseDSNs(ctx context.Context) ([]string, int) {
 	dsns := make(map[string]struct{})
+	discoveryErrors := 0
 	for _, dsn := range e.dsn {
-		var dsnURI *url.URL
-		var dsnConnstring string
-
-		if strings.HasPrefix(dsn, "postgresql://") || strings.HasPrefix(dsn, "postgres://") {
-			var err error
-			dsnURI, err = url.Parse(dsn)
-			if err != nil {
-				e.logger.Error("Unable to parse DSN as URI", "dsn", loggableDSN(dsn), "err", config.RedactError(err, dsn))
-				continue
-			}
-		} else if connstringRe.MatchString(dsn) {
-			dsnConnstring = dsn
-		} else {
-			e.logger.Error("Unable to parse DSN as either URI or connstring", "dsn", loggableDSN(dsn))
+		parsedDSN, err := config.NewDSN(dsn)
+		if err != nil {
+			e.logger.Error("Unable to parse DSN as either URI or connstring", "dsn", loggableDSN(dsn), "err", config.RedactError(err, dsn))
+			discoveryErrors++
 			continue
 		}
 
 		server, err := e.servers.GetServer(ctx, dsn)
 		if err != nil {
 			e.logger.Error("Error opening connection to database", "dsn", loggableDSN(dsn), "err", config.RedactError(err, dsn))
+			discoveryErrors++
 			continue
 		}
 		dsns[dsn] = struct{}{}
 
 		// If autoDiscoverDatabases is true, set first dsn as master database (Default: false)
-		server.master = true
+		server.setMaster(true)
 
 		databaseNames, err := queryDatabases(ctx, server)
 		if err != nil {
 			e.logger.Error("Error querying databases", "dsn", loggableDSN(dsn), "err", config.RedactError(err, dsn))
+			discoveryErrors++
 			continue
 		}
 		for _, databaseName := range databaseNames {
@@ -75,26 +62,17 @@ func (e *Exporter) discoverDatabaseDSNs(ctx context.Context) []string {
 				continue
 			}
 
-			if dsnURI != nil {
-				dsnURI.Path = databaseName
-				dsn = dsnURI.String()
-			} else {
-				// replacing one dbname with another is complicated.
-				// just append new dbname to override.
-				dsn = fmt.Sprintf("%s dbname=%s", dsnConnstring, databaseName)
-			}
-			dsns[dsn] = struct{}{}
+			discoveredDSN := parsedDSN.WithDatabase(databaseName).GetConnectionString()
+			dsns[discoveredDSN] = struct{}{}
 		}
 	}
 
-	result := make([]string, len(dsns))
-	index := 0
+	result := make([]string, 0, len(dsns))
 	for dsn := range dsns {
-		result[index] = dsn
-		index++
+		result = append(result, dsn)
 	}
 
-	return result
+	return result, discoveryErrors
 }
 
 func (e *Exporter) scrapeDSN(ctx context.Context, ch chan<- prometheus.Metric, dsn string) error {
@@ -106,7 +84,7 @@ func (e *Exporter) scrapeDSN(ctx context.Context, ch chan<- prometheus.Metric, d
 
 	// Check if autoDiscoverDatabases is false, set dsn as master database (Default: false)
 	if !e.autoDiscoverDatabases {
-		server.master = true
+		server.setMaster(true)
 	}
 
 	// Check if map versions need to be updated

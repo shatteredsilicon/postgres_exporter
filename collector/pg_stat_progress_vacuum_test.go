@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/blang/semver/v4"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/smartystreets/goconvey/convey"
@@ -217,4 +218,90 @@ func TestPGStatProgressVacuumCollectorOIDRelname(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("There were unfulfilled exceptions: %+v", err)
 	}
+}
+
+func TestPGStatProgressVacuumCollectorVersions(t *testing.T) {
+	t.Run("before PG 9.6 skips query", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("Error opening a stub db connection: %s", err)
+		}
+		defer db.Close()
+
+		inst := &instance{db: db, version: semver.MustParse("9.5.0")}
+		ch := make(chan prometheus.Metric, 1)
+		if err := (&PGStatProgressVacuumCollector{}).Update(context.Background(), inst, ch); err != nil {
+			t.Fatalf("Update() unexpected error: %v", err)
+		}
+		if len(ch) != 0 {
+			t.Fatalf("expected no metrics on PG 9.5, got %d", len(ch))
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("unmet expectations: %v", err)
+		}
+	})
+
+	t.Run("PG 11 uses 10-param query", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("Error opening a stub db connection: %s", err)
+		}
+		defer db.Close()
+
+		inst := &instance{db: db, version: semver.MustParse("11.0.0")}
+		columns := []string{
+			"datname", "relname", "phase", "heap_blks_total", "heap_blks_scanned",
+			"heap_blks_vacuumed", "index_vacuum_count", "max_dead_tuples", "num_dead_tuples",
+		}
+		rows := sqlmock.NewRows(columns).AddRow("postgres", "a_table", 1, 100, 50, 25, 1, 1000, 10)
+		mock.ExpectQuery(sanitizeQuery(statProgressVacuumQueryBefore12)).WillReturnRows(rows)
+
+		ch := make(chan prometheus.Metric, 20)
+		if err := (&PGStatProgressVacuumCollector{}).Update(context.Background(), inst, ch); err != nil {
+			t.Fatalf("Update() unexpected error: %v", err)
+		}
+		close(ch)
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("unmet expectations: %v", err)
+		}
+	})
+
+	t.Run("PG 17 emits dead tuple bytes and item ids", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("Error opening a stub db connection: %s", err)
+		}
+		defer db.Close()
+
+		inst := &instance{db: db, version: semver.MustParse("17.0.0")}
+		columns := []string{
+			"datname", "relname", "phase", "heap_blks_total", "heap_blks_scanned",
+			"heap_blks_vacuumed", "index_vacuum_count", "max_dead_tuple_bytes", "dead_tuple_bytes", "num_dead_item_ids",
+		}
+		rows := sqlmock.NewRows(columns).AddRow("postgres", "a_table", 1, 100, 50, 25, 1, 67108864, 4096, 123)
+		mock.ExpectQuery(sanitizeQuery(statProgressVacuumQueryPG17)).WillReturnRows(rows)
+
+		ch := make(chan prometheus.Metric, 20)
+		if err := (&PGStatProgressVacuumCollector{}).Update(context.Background(), inst, ch); err != nil {
+			t.Fatalf("Update() unexpected error: %v", err)
+		}
+		close(ch)
+
+		gotDescs := make(map[string]float64)
+		for m := range ch {
+			gotDescs[m.Desc().String()] = readMetric(m).value
+		}
+		if got := gotDescs[statProgressVacuumMaxDeadTupleBytes.String()]; got != 67108864 {
+			t.Errorf("max_dead_tuple_bytes = %v, want 67108864", got)
+		}
+		if got := gotDescs[statProgressVacuumDeadTupleBytes.String()]; got != 4096 {
+			t.Errorf("dead_tuple_bytes = %v, want 4096", got)
+		}
+		if got := gotDescs[statProgressVacuumNumDeadItemIDs.String()]; got != 123 {
+			t.Errorf("num_dead_item_ids = %v, want 123", got)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("unmet expectations: %v", err)
+		}
+	})
 }

@@ -116,6 +116,10 @@ func (c PGDatabaseCollector) Update(ctx context.Context, instance *instance, ch 
 			prometheus.GaugeValue, connLimitMetric, database,
 		)
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
 
 	// Query the size of the databases
 	for _, datname := range databases {
@@ -136,5 +140,5 @@ func (c PGDatabaseCollector) Update(ctx context.Context, instance *instance, ch 
 
 	}
 
-	return rows.Err()
+	return nil
 }

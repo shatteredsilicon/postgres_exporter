@@ -24,6 +24,7 @@ import (
 // password have no flag of their own: flags are readable via /proc, so those
 // secrets arrive by env var or through the *File paths.
 type dataSourceOpts struct {
+	DSN      string
 	URI      string
 	URIFile  string
 	UserFile string
@@ -60,6 +61,10 @@ func getDataSources(opts dataSourceOpts) ([]string, error) {
 	var dsn = os.Getenv("DATA_SOURCE_NAME")
 	if len(dsn) != 0 {
 		return strings.Split(dsn, ","), nil
+	}
+
+	if opts.DSN != "" {
+		return []string{opts.DSN}, nil
 	}
 
 	var user, pass, uri string

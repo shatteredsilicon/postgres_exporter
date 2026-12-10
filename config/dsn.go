@@ -34,18 +34,37 @@ type DSN struct {
 	query    url.Values
 }
 
-// String makes a dsn safe to print by excluding any passwords. This allows dsn to be used in
-// strings and log messages without needing to call a redaction function first.
+// loggableParams are the only connection parameters that may be logged. host, port and user
+// are stored outside the query but are listed for RedactSecrets.
+var loggableParams = map[string]bool{
+	"host":             true,
+	"hostaddr":         true,
+	"port":             true,
+	"user":             true,
+	"dbname":           true,
+	"service":          true,
+	"application_name": true,
+	"sslmode":          true,
+}
+
+// String returns dsn for logging, with the password masked and only loggableParams kept.
 func (d DSN) String() string {
+	query := url.Values{}
+	for k, v := range d.query {
+		if loggableParams[k] {
+			query[k] = v
+		}
+	}
+
 	if d.password != "" {
-		return fmt.Sprintf("%s://%s:******@%s%s?%s", d.scheme, d.username, d.host, d.path, d.query.Encode())
+		return fmt.Sprintf("%s://%s:******@%s%s?%s", d.scheme, d.username, d.host, d.path, query.Encode())
 	}
 
 	if d.username != "" {
-		return fmt.Sprintf("%s://%s@%s%s?%s", d.scheme, d.username, d.host, d.path, d.query.Encode())
+		return fmt.Sprintf("%s://%s@%s%s?%s", d.scheme, d.username, d.host, d.path, query.Encode())
 	}
 
-	return fmt.Sprintf("%s://%s%s?%s", d.scheme, d.host, d.path, d.query.Encode())
+	return fmt.Sprintf("%s://%s%s?%s", d.scheme, d.host, d.path, query.Encode())
 }
 
 // GetConnectionString returns the connection string to pass to the driver
@@ -70,8 +89,10 @@ func (d DSN) GetConnectionString() string {
 	}
 
 	// Username and Password
-	if d.username != "" {
+	if d.password != "" {
 		u.User = url.UserPassword(d.username, d.password)
+	} else if d.username != "" {
+		u.User = url.User(d.username)
 	}
 
 	return u.String()
@@ -147,6 +168,29 @@ func (d DSN) WithDatabase(database string) DSN {
 // NewDSN parses a connection string into a DSN.
 func NewDSN(in string) (DSN, error) {
 	return dsnFromString(in)
+}
+
+// ParseKeyValueDSN parses a libpq key=value connection string into a DSN.
+func ParseKeyValueDSN(in string) (DSN, error) {
+	return dsnFromKeyValue(in)
+}
+
+// HostPort returns the host:port fingerprint for d, defaulting host to
+// "localhost" and port to "5432".
+func (d DSN) HostPort() string {
+	host, port := d.host, ""
+	if h, p, err := net.SplitHostPort(d.host); err == nil {
+		host, port = h, p
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(d.host, "]"), "[")
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	if port == "" {
+		port = "5432"
+	}
+	return host + ":" + port
 }
 
 // dsnFromString parses a connection string into a dsn. It will attempt to parse the string as
@@ -265,9 +309,13 @@ func dsnFromKeyValue(in string) (DSN, error) {
 	}
 
 	if port == "" {
-		d.host = hostname
+		if strings.Contains(hostname, ":") && !strings.HasPrefix(hostname, "[") {
+			d.host = "[" + hostname + "]"
+		} else {
+			d.host = hostname
+		}
 	} else {
-		d.host = fmt.Sprintf("%s:%s", hostname, port)
+		d.host = net.JoinHostPort(hostname, port)
 	}
 
 	d.query = query
