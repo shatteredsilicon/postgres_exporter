@@ -14,4 +14,9 @@
 /release
 /*.prom
 /.metrics.*.*.prom
-vendor/
+/.metrics.*.*.prom.unique
+/.assets-branch
+/.metrics.*.added
+/.metrics.*.removed
+/tools/src
+/vendor
